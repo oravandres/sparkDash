@@ -42,8 +42,9 @@ export const SUITE_VERSION = 2;
  *      reads every person's total from 'Answer: Ana=<n>, …'; reasoning answers are any two numbers;
  *      a restated instruction ('Answer: <final number>') is not read as an answer line
  *   5: math notation, shopping units and inline postscripts. Longer ds41-fast math and MMLU-Pro replies.
+ *   6: unordered solution sets with integer multiples of square roots
  */
-export const SCORING_VERSION = 5;
+export const SCORING_VERSION = 6;
 /** Fixed `seed` field sent with every request (servers that honour it stay reproducible). */
 export const REQUEST_SEED = 1234;
 
@@ -1441,10 +1442,10 @@ function mathForm(value, item) {
   if (/\b(?:what|which) grade\b/i.test(question)) {
     s = s.replace(/^(?:\\\()?(\d+)(?:\^\{(?:st|nd|rd|th)\}|st|nd|rd|th)(?:\\\))?grade$/i, "$1");
   }
-  if (/\b(?:roots|unordered set|all (?:such )?integers)\b/i.test(question) &&
+  if (/\b(?:roots|unordered set|all (?:such )?integers|all (?:the )?solutions)\b/i.test(question) &&
       !/\b(?:order|ascending|descending|increasing|decreasing|respectively)\b/i.test(question)) {
-    const terms = s.replace(/^\\\{(.*)\\\}$/, "$1").split(",");
-    if (terms.every(t => /^-?\d+(?:(?:\\pm|[+-])\\sqrt\{\d+\})?$/.test(t))) {
+    const terms = s.replace(/^\\\{(.*)\\\}$/, "$1").replace(/±/g, "\\pm").split(",");
+    if (terms.every(t => /^-?\d+(?:(?:\\pm|[+-])\d*\\sqrt\{\d+\})?$/.test(t))) {
       s = terms.flatMap(t => t.includes("\\pm") ? [t.replace("\\pm", "+"), t.replace("\\pm", "-")] : [t]).sort().join(",");
     }
   }

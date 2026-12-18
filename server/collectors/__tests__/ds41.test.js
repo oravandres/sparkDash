@@ -94,7 +94,7 @@ test("ds41-fast gives the two long reasoning categories more output space", () =
   assert.deepEqual(limits("vllm"), { mmlupro: 6144, math500: 8192, gsm8k: 8192 });
   assert.deepEqual(limits("ds41-fast", 32768), limits("vllm"));
   assert.deepEqual(limits("ds41-fast", null), limits("vllm"));
-  assert.equal(SCORING_VERSION, 5);
+  assert.equal(SCORING_VERSION, 6);
 });
 
 test("math takes the full last answer, including intervals, coordinates and TeX", () => {
@@ -129,6 +129,15 @@ test("only unordered roots and sets allow reordering or expansion", () => {
   assert.ok(!scoreItem(roots, "Answer: 1-\\sqrt{19},1+\\sqrt{19},0").ok);
   assert.ok(!scoreItem({ ...roots, prompt: "Enter roots in ascending order.", expected: "1,2" }, "Answer: 2,1").ok);
   assert.ok(!scoreItem({ ...roots, prompt: "Enter the coordinates.", expected: "1,2" }, "Answer: 2,1").ok);
+});
+
+test("all solutions accepts both expanded radical terms and rejects a different solution set", () => {
+  const item = { category: "math500", prompt: "Enter all the solutions, separated by commas.", expected: "3 \\pm 2 \\sqrt{2}" };
+  const pair = "3-2\\sqrt2, 3+2\\sqrt2";
+  assert.ok(scoreItem(item, "Answer: " + pair).ok);
+  assert.ok(scoreItem(item, "Answer: 3 ± 2\\sqrt2").ok);
+  assert.ok(!scoreItem(item, "Answer: -3-2\\sqrt2, -3+2\\sqrt2, " + pair).ok);
+  assert.ok(!scoreItem(item, "Answer: 3-\\sqrt2, 3+\\sqrt2").ok);
 });
 
 test("ordinal grade labels only qualify answers to grade questions", () => {
