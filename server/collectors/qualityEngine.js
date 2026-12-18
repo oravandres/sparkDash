@@ -124,7 +124,7 @@ async function getJson(fetchImpl, url, { apiKey = null, signal = null } = {}) {
  * Shape "openai-completions": vLLM/TensorFold, position 0 null, then `{ id: { logprob, rank, decoded_token } }`.
  * @returns {Promise<object>} capability descriptor; `promptLogprobs` false carries `reason`.
  */
-export async function probePromptLogprobs(baseUrl, modelId, { apiKey = null, signal = null, fetchImpl = undiciFetch, cap = null } = {}) {
+export async function probePromptLogprobs(baseUrl, modelId, { apiKey = null, signal = null, fetchImpl = undiciFetch, cap = null, backend = null } = {}) {
   const body = (k) => ({
     model: modelId || undefined,
     prompt: PROBE_PROMPT,
@@ -143,6 +143,10 @@ export async function probePromptLogprobs(baseUrl, modelId, { apiKey = null, sig
   }
   const choice = first.json?.choices?.[0];
   const rows = choice?.prompt_logprobs;
+  if (first.status === 404 && backend === "ds41-fast" && !first.json?.error) {
+    out.reason = "This ds41-fast server does not expose the prompt token log probabilities required for Fidelity (/v1/completions).";
+    return out;
+  }
   if (first.status !== 200) {
     out.reason = `HTTP ${first.status}: ${first.json?.error?.message || first.text || "no body"}`;
     return out;
@@ -229,6 +233,7 @@ export async function probeEngine(baseUrl, { modelId = null, apiKey = null, sign
       signal,
       fetchImpl,
       cap: record.promptLogprobsCap,
+      backend: first ? kind : null,
     });
   }
   return { record, capabilities, modelsReachable: models != null, probedAt: Date.now() };

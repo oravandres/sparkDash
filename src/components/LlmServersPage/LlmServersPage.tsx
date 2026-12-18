@@ -119,11 +119,11 @@ function LlmServerCard({
           <span>{t("llmServer.runningWaiting")}</span>
         </div>
         <div className="sp-tile">
-          <b>{available ? fmtNum(decode) : "—"}</b>
+          <b>{available && llm?.measurementValid !== false ? fmtNum(decode) : "—"}</b>
           <span>{t("llmServer.decodeTps")}</span>
         </div>
         <div className="sp-tile">
-          <b>{available ? fmtNum(prefill) : "—"}</b>
+          <b>{available && llm?.measurementValid !== false ? fmtNum(prefill) : "—"}</b>
           <span>{t("llmServer.prefillTps")}</span>
         </div>
         <div className="sp-tile">

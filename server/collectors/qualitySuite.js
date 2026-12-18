@@ -41,8 +41,9 @@ export const SUITE_VERSION = 2;
  *   4: graded scorers (suite v2): arithmetic counts the correct 'Step n: <value>' lines, tracking
  *      reads every person's total from 'Answer: Ana=<n>, …'; reasoning answers are any two numbers;
  *      a restated instruction ('Answer: <final number>') is not read as an answer line
+ *   5: math notation, shopping units and inline postscripts. Longer ds41-fast math and MMLU-Pro replies.
  */
-export const SCORING_VERSION = 4;
+export const SCORING_VERSION = 5;
 /** Fixed `seed` field sent with every request (servers that honour it stay reproducible). */
 export const REQUEST_SEED = 1234;
 
@@ -523,7 +524,7 @@ export function followCheck(rule, t) {
     case "ends-with":
       return t.trim().endsWith(rule.e);
     case "postscript":
-      return /(^|\n)\s*P\.S\./.test(t);
+      return /(?:(?:^|\n)[ \t]*|[.!?][ \t]+)P\.S\.[ \t]+[^\s"'].*$/.test(t.trimEnd());
     case "lowercase":
       return t === t.toLowerCase();
     case "uppercase":
@@ -694,6 +695,7 @@ const MMLU_MAX_TOKENS = 1024;
 /** MMLU-Pro needs reasoning (ten options, harder stems): thinking on with room for it. */
 const MMLUPRO_MAX_TOKENS = 6144;
 const MATH_MAX_TOKENS = 8192;
+const DS41_REASONING_LIMIT = 32768;
 
 /**
  * GSM8K test-split items whose reference answer is wrong or whose wording admits more than one
@@ -961,9 +963,9 @@ export function longSizesForContext(sizes, contextLength) {
 const GENERATORS = { qa: genQa, tokenizer: genTokenizer, reason: genReason, arith: genArith, track: genTrack, gsm8k: genGsm8k, mmlu: genMmlu, mmlupro: genMmluPro, math500: genMath500, follow: genFollow };
 
 /**
- * @param {{ categories?: string[], longSizes?: number[], longItems?: number }} [opts]
+ * @param {{ categories?: string[], longSizes?: number[], longItems?: number, backend?: string | null, contextLength?: number | null }} [opts]
  */
-export function generateSuite({ categories = QUALITY_CATEGORIES, longSizes = [], longItems = 2 } = {}) {
+export function generateSuite({ categories = QUALITY_CATEGORIES, longSizes = [], longItems = 2, backend = null, contextLength = null } = {}) {
   const items = [];
   for (const cat of QUALITY_CATEGORIES) {
     if (!categories.includes(cat)) continue;
@@ -976,7 +978,13 @@ export function generateSuite({ categories = QUALITY_CATEGORIES, longSizes = [],
     } else if (cat === "divergence") {
       items.push(...divergenceItems());
     } else {
-      items.push(...GENERATORS[cat]());
+      const generated = GENERATORS[cat]();
+      // Reserve at least half the context for the question. Leave small and unknown contexts alone.
+      if (backend === "ds41-fast" && contextLength >= 2 * DS41_REASONING_LIMIT &&
+          (cat === "mmlupro" || cat === "math500")) {
+        for (const item of generated) item.maxTokens = DS41_REASONING_LIMIT;
+      }
+      items.push(...generated);
     }
   }
   return items;
@@ -1151,7 +1159,7 @@ export function normalizeAnswerRemainder(rest, { paren: dropParen = true } = {})
     if (next === r) break;
     r = next;
   }
-  r = r.replace(/\$+/g, " ").replace(/[\u2212\u2013]/g, "-");
+  r = r.replace(/\\?\$+/g, " ").replace(/[\u2212\u2013]/g, "-");
   r = r.replace(/^[\s*_`]*(?:the\s+)?(?:final\s+)?(?:number|answer|result|total|value)\s+(?:is|=)\s*/i, "");
   const paren = dropParen ? r.match(/\s*\(([^()]*)\)[\s*_`.]*$/) : null;
   if (
@@ -1166,7 +1174,7 @@ export function normalizeAnswerRemainder(rest, { paren: dropParen = true } = {})
 }
 
 /** Remainder of the last 'Answer:' line in the visible reply (normalised), or null. */
-function lastAnswerRemainder(text) {
+function lastAnswerRemainder(text, options) {
   let last = null;
   for (const m of visibleAnswer(text).matchAll(ANSWER_LINE_RE)) {
     // A model that restates the instruction ("… a line 'Answer: <final number>'") has not answered
@@ -1174,20 +1182,21 @@ function lastAnswerRemainder(text) {
     if (/^\s*<[^>]*>/.test(m[1])) continue;
     last = m;
   }
-  return last ? normalizeAnswerRemainder(last[1]) : null;
+  return last ? normalizeAnswerRemainder(last[1], options) : null;
 }
 
 const toNum = (tok) => Number(tok.replace(/[,\u00a0\u202f]/g, ""));
 
 /** @returns {{ first: number, second: number } | null} the two numbers of the last 'Answer:' line */
-export function parseReasonAnswer(text) {
-  const rest = lastAnswerRemainder(text);
+export function parseReasonAnswer(text, shape) {
+  let rest = lastAnswerRemainder(text);
+  if (shape === "shop" && rest) rest = rest.replace(/(\d)\s+dollars?\b/gi, "$1");
   const m = rest == null ? null : rest.match(PAIR_FULL);
   return m ? { first: toNum(m[1]), second: toNum(m[2]) } : null;
 }
 
 export function scoreReason(item, reply) {
-  const got = parseReasonAnswer(reply);
+  const got = parseReasonAnswer(reply, item.shape);
   // Suite v1 items named the pair jar/box; v2 shapes name it first/second.
   const want = { first: item.expected.first ?? item.expected.jar, second: item.expected.second ?? item.expected.box };
   return {
@@ -1397,12 +1406,20 @@ export function normalizeMathAnswer(s) {
     if (depth !== 0) break;
     r = r.slice(0, m.index) + r.slice(open, j - 1) + r.slice(j);
   }
-  r = r.replace(/\$/g, "").replace(/\\[dt]frac/g, "\\frac").replace(/\\left|\\right/g, "").replace(/\\[,;!: ]/g, "");
+  r = r.replace(/\\?\$/g, " ").trim().replace(/\\[dt]frac/g, "\\frac").replace(/\\left|\\right/g, "");
+  r = r.replace(/^\\\((.*)\\\)\.?$/, "$1").replace(/^\\\[(.*)\\\]\.?$/, "$1");
+  // Protect matrix row separators from the TeX spacing cleanup.
+  r = r.replace(/,\\!\s*/g, ",").replace(/\\\\\[\d+pt\]/g, "\\\\").replace(/(?<!\\)\\[,;!: ]/g, "");
+  r = r.replace(/\\sqrt(\d)/g, "\\sqrt{$1}").replace(/_\{(\d)\}/g, "_$1");
+  r = r.replace(/\\frac\s*(\d|\{\d+\})\s*(\d|\{\d+\})(?!\d)/g,
+    (_, n, d) => "\\frac{" + n.replace(/[{}]/g, "") + "}{" + d.replace(/[{}]/g, "") + "}");
+  // Do not collapse a mixed number into an improper fraction with different digits.
+  r = r.replace(/(\d)\s*(?=\\frac\{\d+\}\{\d+\})/g, "$1 ");
   r = r.replace(/\^\{?\\circ\}?/g, "").replace(/\\%|%/g, "").replace(/\\(?:cdot|times)/g, "*");
   for (let i = 0; i < 3; i++) r = r.replace(/\\frac\{([^{}]*)\}\{([^{}]*)\}/g, (m, a, b) => (/^[\w.\\]+$/.test(a) && /^[\w.\\]+$/.test(b) ? `${a}/${b}` : m));
-  r = r.replace(/\\frac(\d)(\d)/g, "$1/$2");
-  r = r.replace(/(\d),(?=\d{3}(?!\d))/g, "$1");
-  r = r.replace(/\s+/g, "");
+  if (/^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(r)) r = r.replace(/,/g, "");
+  r = r.replace(/\s+/g, " ").replace(/(?<!\d) | (?!\d)/g, "");
+  r = r.replace(/^(-?)\.(?=\d)/, (_, sign) => sign + "0.");
   r = r.replace(/^[a-z]\s*=\s*/i, "").replace(/^[a-z]\\in/i, "").replace(/\.$/, "").replace(/^\((-?[\w./\\]+)\)$/, "$1");
   r = r.replace(/^\{(.*)\}$/, "$1");
   return r;
@@ -1410,21 +1427,46 @@ export function normalizeMathAnswer(s) {
 
 function mathValue(s) {
   const frac = s.match(/^(-?\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/);
-  if (frac) return Number(frac[1]) / Number(frac[2]);
+  if (frac) return Number(frac[2]) ? Number(frac[1]) / Number(frac[2]) : null;
   return /^-?\d+(?:\.\d+)?$/.test(s) ? Number(s) : null;
+}
+
+function mathForm(value, item) {
+  let s = normalizeMathAnswer(value);
+  const column = s.match(/^\\begin\{pmatrix\}([^&]+)\\end\{pmatrix\}$/);
+  if (column && column[1].includes("\\\\")) s = "(" + column[1].split("\\\\").join(",") + ")";
+  if (/^\\\{-?\d+\\\}$/.test(s)) s = s.slice(2, -2);
+  if (/^\d+(?:\\sqrt\{\d+\})?\+\d+(?:\\sqrt\{\d+\})?$/.test(s)) s = s.split("+").sort().join("+");
+  const question = item.prompt || "";
+  if (/\b(?:what|which) grade\b/i.test(question)) {
+    s = s.replace(/^(?:\\\()?(\d+)(?:\^\{(?:st|nd|rd|th)\}|st|nd|rd|th)(?:\\\))?grade$/i, "$1");
+  }
+  if (/\b(?:roots|unordered set|all (?:such )?integers)\b/i.test(question) &&
+      !/\b(?:order|ascending|descending|increasing|decreasing|respectively)\b/i.test(question)) {
+    const terms = s.replace(/^\\\{(.*)\\\}$/, "$1").split(",");
+    if (terms.every(t => /^-?\d+(?:(?:\\pm|[+-])\\sqrt\{\d+\})?$/.test(t))) {
+      s = terms.flatMap(t => t.includes("\\pm") ? [t.replace("\\pm", "+"), t.replace("\\pm", "-")] : [t]).sort().join(",");
+    }
+  }
+  return s;
 }
 
 /** MATH-500: the last 'Answer:' line in canonical form against the reference. */
 export function scoreMath(item, reply) {
-  const rest = lastAnswerRemainder(reply);
+  // Parentheses can be part of a coordinate, interval or expression.
+  const rest = lastAnswerRemainder(reply, { paren: false });
   if (rest == null) return { ok: false, parsed: null, labeled: false };
-  const got = normalizeMathAnswer(rest);
-  const want = normalizeMathAnswer(item.expected);
+  const got = mathForm(rest, item);
+  let want = mathForm(item.expected, item);
+  // Some keys include a unit despite the suite asking for a bare value.
+  if (mathValue(got) != null) want = want.replace(/(?:inches\^2|cm\^2|cents|degrees)$/, "");
   let ok = got !== "" && got === want;
   if (!ok) {
     const a = mathValue(got);
     const b = mathValue(want);
-    if (a != null && b != null) ok = Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b));
+    if (Number.isFinite(a) && Number.isFinite(b) && Math.max(Math.abs(a), Math.abs(b)) <= Number.MAX_SAFE_INTEGER) {
+      ok = Math.abs(a - b) <= 1e-9;
+    }
   }
   return { ok, parsed: got || null, labeled: true };
 }
@@ -1469,7 +1511,7 @@ export function scoreItem(item, reply) {
  * `truncated` and `disputed`; `total` is every row. A category with truncated rows is marked
  * `budgetLimited`: its pct covers only the replies that finished, so it is an upper-bound
  * reading of what the model does under this budget, not a clean score.
- * @param {Array<{ category: string, ok: boolean, completionTokens?: number, finishReason?: string | null, longCorrect?: number, longTotal?: number, longStale?: number, error?: string | null, disputed?: boolean | string | null }>} rows
+ * @param {Array<{ category: string, ok: boolean, maxTokens?: number, completionTokens?: number, finishReason?: string | null, longCorrect?: number, longTotal?: number, longStale?: number, error?: string | null, disputed?: boolean | string | null }>} rows
  */
 export function summarize(rows) {
   /** @type {Record<string, any>} */
@@ -1481,6 +1523,9 @@ export function summarize(rows) {
         passed: 0, total: 0, scored: 0, pct: null, errors: 0, truncated: 0, disputed: 0, budgetLimited: false,
         completionTokens: 0, hitMaxTokens: 0,
       });
+    // Only display a common limit when the rows agree, including after a resume.
+    if (!c.total && r.maxTokens != null) c.maxTokens = r.maxTokens;
+    if (r.maxTokens !== c.maxTokens) delete c.maxTokens;
     c.total += 1;
     const why = qualityRowUnscored(r);
     if (why === "error") c.errors += 1;

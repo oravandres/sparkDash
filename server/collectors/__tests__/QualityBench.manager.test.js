@@ -80,6 +80,27 @@ const startOpts = (port, extra = {}) => ({
   ...extra,
 });
 
+test("the ds41-fast request budget reaches the server and the saved category", async () => {
+  const { mgr } = tmpManager();
+  const limits = [];
+  const srv = await server((req, res, body) => {
+    limits.push(body.max_tokens);
+    if (limits.length !== 1) return;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end('data: {"choices":[{"delta":{"content":"Answer: A"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  try {
+    const job = mgr.start(startOpts(srv.port, { backend: "ds41-fast", categories: ["mmlupro"] }));
+    await until(() => limits.length === 2);
+    mgr.cancel("s1", job.benchId);
+    await until(() => !mgr.activeBySpark.has("s1"));
+    assert.equal(limits[0], 32768);
+    assert.equal(mgr.getJob(job.benchId).results.categories.mmlupro.maxTokens, limits[0]);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("config stores suite and scoring versions", () => {
   const { mgr } = tmpManager();
   mgr.activeBySpark.clear();

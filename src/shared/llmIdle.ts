@@ -2,14 +2,14 @@ import { formatSince } from "./formatSince";
 
 interface LlmRates {
   generationTps: number;
-  prefillTps: number;
+  prefillTps: number | null;
   /** A prompt is mid-prefill (engines that publish counters only when a request finishes). */
   prefillActive?: boolean;
   /** A request is decoding even when the engine has not reported a rate. */
   decodeActive?: boolean;
 }
 
-const serving = (tps: number) => Number.isFinite(tps) && tps > 0;
+const serving = (tps: number | null) => tps != null && Number.isFinite(tps) && tps > 0;
 
 /**
  * True when the endpoint is neither generating nor prefilling right now. A prompt
