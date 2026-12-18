@@ -659,6 +659,7 @@ export class LlmProbe {
   }
 
   _noteFailure(message) {
+    this._ds41Output = null;
     this._mlxServeLive = null;
     this.models = [];
     this.error = message;
@@ -700,6 +701,8 @@ export class LlmProbe {
   }
 
   _resetDetection() {
+    this._ds41 = false;
+    this._ds41Output = null;
     this._dropEngineProbe();
     this.serverIsOpenAI = null;
     this.backendType = null;
@@ -828,6 +831,7 @@ export class LlmProbe {
       return "ok";
     }
     if (status === 401 || status === 403) {
+      this._ds41Output = null;
       this.authOpen = false;
       return "auth";
     }
@@ -1302,6 +1306,7 @@ export class LlmProbe {
 
     // Model info from /v1/models — 401/403 means protected; other failure = down
     let modelsOk = false;
+    let sparky1214 = false;
     let owned = null;
     let flareCard = false;
     let flareInfo = null;
@@ -1322,7 +1327,13 @@ export class LlmProbe {
           typeof model?.id === "string" && model.id.trim().length > 0
         );
         this.models = [...new Set(validModels.map((model) => model.id))];
-        const model = validModels[0];
+        // Sparky publishes one 1214 checkpoint under two client names.
+        const primary = "DeepSeek-V4.1-Flash-1214";
+        sparky1214 = this.spark.id === "sparky" && this.models.includes(primary);
+        if (sparky1214 && this.models.length === 2 && this.models.includes("DeepSeek-V4.1-Flash-1017")) {
+          this.models = [primary];
+        }
+        const model = validModels.find(m => m.id === this.models[0]);
         servedModelId = this.models.length > 1
           ? model.id
           : normalizeModelId(model?.id || null);
@@ -1612,7 +1623,7 @@ export class LlmProbe {
               this._applyRadianceLiveRates(txt);
             } else if (this.backendType == null || this.backendType === "vllm") {
               this.backendType = "vllm";
-              this._applyVllmMetrics(txt, dtSec);
+              this._applyVllmMetrics(txt, dtSec, sparky1214);
               // Only mlx-serve publishes these live gauges; a plain vLLM (or a
               // compatibility proxy) must keep the stock counter rates.
               if (LlmProbe._metricsLookLikeMlxServe(txt)) {
@@ -1620,7 +1631,7 @@ export class LlmProbe {
               }
             }
           }
-        } else if (this.backendType === "splash" || this.backendType === "infernix") {
+        } else if (sparky1214 || this._ds41 || this.backendType === "splash" || this.backendType === "infernix") {
           this._markUnmeasured(`metrics endpoint answered ${metricsRes.status}`);
         } else if (
           (this.backendType == null || this.backendType === "vllm") &&
@@ -1631,7 +1642,7 @@ export class LlmProbe {
           this.backendType = "vllm";
         }
       } catch {
-        if (this.backendType === "splash" || this.backendType === "infernix") {
+        if (sparky1214 || this._ds41 || this.backendType === "splash" || this.backendType === "infernix") {
           this._markUnmeasured("metrics request failed");
         } else if (
           (this.backendType == null || this.backendType === "vllm") &&
@@ -2101,6 +2112,7 @@ export class LlmProbe {
    * @param {string} reason
    */
   _markUnmeasured(reason, { reseed = true } = {}) {
+    this._ds41Output = null;
     this._mlxServeLive = null;
     this.measurementValid = false;
     this.measurementError = reason;
@@ -3808,7 +3820,7 @@ export class LlmProbe {
     this.prefillTps = rate(cur.prefill - prev.prefill);
   }
 
-  _applyVllmMetrics(txt, dtSec) {
+  _applyVllmMetrics(txt, dtSec, sparky1214 = false) {
     // Optional counters are absent on some builds: clear first so a missing
     // series is unknown this poll, not the previous poll's value.
     this._clearCumulativeCounters();
@@ -3816,7 +3828,37 @@ export class LlmProbe {
     const genTokens = this._getVllmMetric(txt, "generation_tokens_total");
     const running = this._getVllmMetric(txt, "num_requests_running");
     const iterSum = this._getVllmMetric(txt, "iteration_tokens_total_sum");
-    if (promptTokens != null && genTokens != null) {
+    const steps = this._getPromMetric(txt, "ds41_steps_total");
+    if (steps != null || (promptTokens == null && (this._ds41 || sparky1214))) {
+      // Token deltas are meaningful across consecutive successful scrapes only.
+      const output = this._getPromMetric(txt, "ds41_emitted_tokens_total");
+      const prev = this._ds41Output;
+      if (steps != null) this._ds41 = true;
+      this._tokenCountsSeeded = false;
+      this.totalPromptTokens = null;
+      this.totalCachedTokens = null;
+      this.cachedPrefillTps = this.uncachedPrefillTps = null;
+      this.prefillTps = 0;
+      if (steps == null || output == null || running == null ||
+          this._getVllmMetric(txt, "num_requests_waiting") == null) {
+        this._markUnmeasured("Incomplete ds41-fast metrics");
+        return;
+      }
+      this._ds41Output = this.totalOutputTokens = output;
+      this.generationTps = 0;
+      if (prev != null && output >= prev && dtSec > 0 && dtSec < 10) {
+        this.generationTps = Math.round((output - prev) * 100 / dtSec) / 100;
+      } else {
+        this.measurementValid = false;
+        this.measurementError = "Waiting for a second ds41-fast sample";
+      }
+      this.decodeActive = running > 0 && this.generationTps > 0;
+    } else {
+      if (this._ds41) this.generationTps = 0;
+      this._ds41 = false;
+      this._ds41Output = null;
+    }
+    if (!this._ds41 && promptTokens != null && genTokens != null) {
       const seeded = this._seedTokenCounts();
       const deltaIn = promptTokens - this.lastTokenCounts.input;
       const deltaOut = genTokens - this.lastTokenCounts.output;
@@ -5153,11 +5195,12 @@ export class LlmProbe {
 
   _getSnapshot() {
     const metricsLive = this.serverIsOpenAI !== null && this.authOpen !== false;
+    const backend = this._ds41 && this.backendType === "vllm" ? "ds41-fast" : this.backendType;
     return {
       port: this.port,
       available: metricsLive,
       via: this._tunnel ? "ssh-tunnel" : "direct",
-      backend: this.backendType,
+      backend,
       modelId: this.models.length > 1 ? this.models[0] : this.modelId || null,
       modelPath: this.modelPath || null,
       /**
@@ -5168,7 +5211,7 @@ export class LlmProbe {
        */
       engineVersion:
         metricsLive &&
-        (this.backendType === "vllm" || this.backendType === "tensorfold" || this.backendType === "ignis")
+        (backend === "vllm" || backend === "tensorfold" || backend === "ignis")
           ? this.engineVersion
           : null,
       models: metricsLive ? [...this.models] : [],
@@ -5191,7 +5234,7 @@ export class LlmProbe {
       perStreamTps: this.perStreamTps,
       perStreamPrefillTps: this.perStreamPrefillTps,
       prefillTpsSource: this.prefillTpsSource,
-      prefillTps: this.prefillTps,
+      prefillTps: backend === "ds41-fast" ? null : this.prefillTps,
       decodeActive: this.decodeActive === true,
       generationTpsSource: this.generationTpsSource,
       prefillActive: this.prefillActive === true,

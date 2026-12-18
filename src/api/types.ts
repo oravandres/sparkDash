@@ -682,7 +682,7 @@ export interface LlmMetrics {
   measurementValid?: boolean;
   /** Why the last poll's stats could not be read; null while they can. */
   measurementError?: string | null;
-  backend: "vllm" | "llama.cpp" | "sglang" | "lmstudio" | "ollama" | "ds4" | "exl3" | "q27" | "tensorfold" | "freetoken" | "radiance" | "strata" | "flare" | "locals" | "splash" | "pico" | "ignis" | "infernix" | "llama-swap" | null;
+  backend: "ds41-fast" | "vllm" | "llama.cpp" | "sglang" | "lmstudio" | "ollama" | "ds4" | "exl3" | "q27" | "tensorfold" | "freetoken" | "radiance" | "strata" | "flare" | "locals" | "splash" | "pico" | "ignis" | "infernix" | "llama-swap" | null;
   /** How the monitor reaches the engine: its own address, or an SSH forward when only SSH gets there. */
   via?: "direct" | "ssh-tunnel";
   modelId: string | null;
@@ -715,7 +715,7 @@ export interface LlmMetrics {
   perStreamPrefillTps?: number | null;
   /** TensorFold: live throughput or a held, cache-inclusive completed-request window. */
   prefillTpsSource?: "live" | "completed-effective" | "completed-split" | null;
-  prefillTps: number;
+  prefillTps: number | null;
   /** A prompt is being processed right now. With no live rate available (TensorFold reports totals only for finished requests) the UI says "prefilling" instead of 0. */
   prefillActive?: boolean;
   /** A request is generating right now, even when the backend has no live rate. */
@@ -2613,6 +2613,7 @@ export interface QualityItemResult {
   /** sha256 prefix of the reply — "identical replies" in compare. */
   hash: string;
   finishReason: string | null;
+  maxTokens?: number;
   completionTokens: number;
   promptTokens: number;
   durationMs: number;
@@ -2695,6 +2696,8 @@ export interface QualityCategorySummary {
   /** WP3, divergence only. */
   divergence?: QualityDivergenceSummary;
   meanCompletionTokens: number;
+  /** Actual request limit when all rows have the same budget. */
+  maxTokens?: number;
   /** Every reply that hit max_tokens, whether or not it had answered by then. */
   hitMaxTokens: number;
   keysFound?: number;

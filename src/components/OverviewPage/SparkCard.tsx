@@ -601,7 +601,7 @@ function SparkCardImpl({
                       backend: backendLabel(headLlm.backend) ?? headLlm.backend ?? "LLM",
                       decode: headLlm.measurementValid === false ? "—" : headLlm.generationTps.toFixed(1),
                       perStream: headLlm.perStreamTps != null ? t("card.workerHeadCompletedDecode", { value: headLlm.perStreamTps.toFixed(1) }) : "",
-                      prefill: headLlm.prefillTpsSource?.startsWith("completed-") ? t("card.workerHeadCompletedPrefill", { value: Math.round(headLlm.prefillTps).toLocaleString() }) : "",
+                      prefill: headLlm.prefillTps != null && headLlm.prefillTpsSource?.startsWith("completed-") ? t("card.workerHeadCompletedPrefill", { value: Math.round(headLlm.prefillTps).toLocaleString() }) : "",
                     })
                   : headSpark
                     ? headSpark.online
@@ -667,6 +667,8 @@ function SparkCardImpl({
                 <div className="eyebrow">{completedPrefill ? t("card.prefillCompleted") : t("card.prefill")}</div>
                 {llm.measurementValid === false ? (
                   <div className="big-num ov-tps__num" title={llm.measurementError ?? t("card.statsCouldNotBeRead")}>—</div>
+                ) : llm.prefillTps == null ? (
+                  <div className="big-num ov-tps__num" title={t("card.prefillNotMeasuredHelp")}>—</div>
                 ) : llm.prefillActive && llm.prefillTps <= 0 ? (
                   <div className="big-num ov-tps__num ov-tps__num--live" title={isStrata ? t("card.prefillProcessingStrata") : t("card.prefillProcessing")}>
                     <span className="ov-tps__dots" aria-hidden />
@@ -677,7 +679,7 @@ function SparkCardImpl({
                 ) : (
                   <div className="big-num ov-tps__num">{Math.round(llm.prefillTps).toLocaleString()}<small>{t("card.tokPerSecond")}</small></div>
                 )}
-                {isTensorFold && !completedPrefill && llm.prefillTps <= 0 && <small className="text-muted">{t("card.notMeasuredLive")}</small>}
+                {(llm.prefillTps == null || (isTensorFold && !completedPrefill && llm.prefillTps <= 0)) && <small className="text-muted">{t("card.notMeasuredLive")}</small>}
                 {llm.measurementValid !== false && completedPrefill && (
                   <small className="text-muted" title={t("card.completedPrefillHelp")}>
                     {llm.prefillTpsSource === "completed-split"
@@ -685,7 +687,7 @@ function SparkCardImpl({
                       : t("card.effectiveIncludesCached")}
                   </small>
                 )}
-                {isStrata && llm.prefillTps > 0 && <small className="text-muted">{t("card.lastReportedMean")}</small>}
+                {isStrata && llm.prefillTps != null && llm.prefillTps > 0 && <small className="text-muted">{t("card.lastReportedMean")}</small>}
               </div>
             </div>
           ) : null}

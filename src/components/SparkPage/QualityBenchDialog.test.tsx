@@ -163,7 +163,7 @@ describe("QualityBenchDialog", () => {
     const items = job.results.items!;
     items[2] = { ...items[2], finishReason: "length", reply: "75 ÷ 2 = 37 remainder 1 …", detail: null };
     items[3] = { ...items[3], category: "gsm8k", id: "gsm8k-0952", disputed: true, reply: "… 60 × 30 = 1800 reports Answer: 1800", detail: "parsed 1800 · disputed reference, not scored: Reference answer 360 is wrong" };
-    job.results.categories.gsm8k = { passed: 0, total: 1, scored: 0, pct: null, errors: 0, truncated: 0, disputed: 1, budgetLimited: false, meanCompletionTokens: 5, hitMaxTokens: 0 };
+    job.results.categories.gsm8k = { passed: 0, total: 1, scored: 0, pct: null, errors: 0, truncated: 0, disputed: 1, budgetLimited: false, meanCompletionTokens: 5, maxTokens: 8192, hitMaxTokens: 0 };
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: job, history: [job], defaults });
     vi.mocked(getQualityBench).mockResolvedValue(job);
     const { root } = render(
@@ -175,6 +175,7 @@ describe("QualityBenchDialog", () => {
     expect(text).toContain("1 reply ran out of token budget before answering, left out");
     expect(text).toContain("budget-limited");
     expect(text).toContain("1 disputed, not scored");
+    expect(text).toContain("0 hit max_tokens (" + (8192).toLocaleString() + ")");
     expect(dialog.querySelector(".q-flag")).not.toBeNull();
     const cells = Array.from(dialog.querySelectorAll("td")).map((td) => td.textContent?.trim());
     expect(cells).toContain("cut");

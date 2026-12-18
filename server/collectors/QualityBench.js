@@ -217,6 +217,7 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
       ok: false,
       excerpt: excerptOf(item, answer, reasoning),
       hash: replyHash(answer),
+      maxTokens: item.maxTokens,
       finishReason: result.finishReason || null,
       completionTokens: Number(result.usage?.completionTokens ?? result.completionTokens) || 0,
       promptTokens: Number(result.usage?.promptTokens ?? result.prefillTokens) || 0,
@@ -1126,6 +1127,8 @@ export class QualityBenchManager {
       const { run: longSizes, skipped } = longSizesForContext(job.config.longSizes, job.config.contextLength);
       job.results.skippedLongSizes = skipped;
       let items = generateSuite({
+        backend: job._backend,
+        contextLength: job.config.contextLength,
         categories: job.config.categories,
         longSizes,
         longItems: job.config.longItems,

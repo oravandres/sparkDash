@@ -517,7 +517,7 @@ export function LlmPanel({
   // Pico publishes the two request gauges on /metrics (pico-dgx-ds4 >= the /metrics front end); every
   // other tile stays null-gated, so a build without counters shows only what it measured.
   const isPicoCounters = isPico && llm?.requestsRunning != null;
-  const showEngineTiles = isVllm || isFreeToken || isStrata || isPicoCounters;
+  const showEngineTiles = isVllm || llm?.backend === "ds41-fast" || isFreeToken || isStrata || isPicoCounters;
   const kvTone =
     llm?.kvCacheUsage == null
       ? ""
@@ -880,7 +880,7 @@ export function LlmPanel({
                     <span className="ov-tps__dots" aria-hidden />
                     <small title={isStrata ? t("llm.strataPrefillingHelp") : t("llm.prefillingHelp")}>{t("llm.prefilling")}</small>
                   </>
-                ) : (isTensorFold || isPico) && prefillTps <= 0 && !completedPrefill ? (
+                ) : (isTensorFold || isPico || llm?.prefillTps === null) && prefillTps <= 0 && !completedPrefill ? (
                   <span title={t("llm.prefillNotMeasuredHelp")}>—</span>
                 ) : (
                   <>
@@ -892,7 +892,7 @@ export function LlmPanel({
               <TrendLine data={prefillHistory} height={44} color="var(--color-info)" />
               {prefillAvg != null && <span className="sp-avg mono">{t("llm.average", { value: fmtAvg(prefillAvg) })}</span>}
               {isStrata && prefillTps > 0 && <span className="sp-avg">{t("llm.lastReportedMean")}</span>}
-              {(isTensorFold || isPico) && !completedPrefill && prefillTps <= 0 && !llm?.prefillActive && (
+              {(isTensorFold || isPico || llm?.prefillTps === null) && !completedPrefill && prefillTps <= 0 && !llm?.prefillActive && (
                 <span className="sp-avg">{t("llm.notMeasuredLive")}</span>
               )}
               {measured && completedPrefill && (

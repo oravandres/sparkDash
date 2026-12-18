@@ -230,7 +230,8 @@ function categoryNotes(cat: QualityCategory, s: QualityCategorySummary, t: TFunc
   }
   if (cat === "reason" || cat === "arith" || cat === "track" || cat === "gsm8k" || cat === "mmlupro" || cat === "math500") {
     notes.push(t("quality.categoryNotes.meanTokens", { value: s.meanCompletionTokens.toLocaleString() }));
-    notes.push(t("quality.categoryNotes.hitLimit", { value: s.hitMaxTokens }));
+    const limit = s.maxTokens != null ? " (" + s.maxTokens.toLocaleString() + ")" : "";
+    notes.push(t("quality.categoryNotes.hitLimit", { value: s.hitMaxTokens }) + limit);
   }
   if (s.errors > 0) notes.push(t("quality.categoryNotes.errors", { count: s.errors }));
   // Scoring v3: unscored rows are named, and a category whose replies were cut off is not a clean score.
