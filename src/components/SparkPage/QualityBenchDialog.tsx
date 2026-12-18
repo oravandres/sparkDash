@@ -956,7 +956,7 @@ function ScoreCard({
   // Overall means over different category sets are not comparable: use the shared categories.
   const shared = compareJob ? sharedOverallDelta(job, compareJob) : null;
   const delta = shared?.delta ?? null;
-  const totalCats = Object.keys(job.results.categories ?? {}).length;
+  const totalCats = Object.values(job.results.categories ?? {}).filter((c) => c?.pct != null).length;
   const overallStats = useMemo(() => (compareJob ? compareQualityOverall(job, compareJob) : null), [job, compareJob]);
   const band = useMemo(() => noiseBand(job, compareJob), [job, compareJob]);
   const verdict = compareJob ? overallVerdict(compareRows, overallStats, band?.overall ?? null) : null;
@@ -996,7 +996,7 @@ function ScoreCard({
         )}
         {!compareJob && !partial && (
           <span className="q-score__hint">
-            {t("quality.meanScores", { categories: Object.keys(job.results.categories ?? {}).length, items: (job.results.items?.length ?? 0).toLocaleString() })}
+            {t("quality.meanScores", { categories: totalCats, items: (job.results.items?.length ?? 0).toLocaleString() })}
           </span>
         )}
       </div>
