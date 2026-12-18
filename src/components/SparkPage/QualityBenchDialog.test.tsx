@@ -352,6 +352,9 @@ describe("QualityBenchDialog", () => {
       passed: 3, total: 4, scored: 4, pct: 75, errors: 0, truncated: 0, disputed: 0, budgetLimited: false, meanCompletionTokens: 5, hitMaxTokens: 0,
       coveragePct: 80, budgetedPct: 60, ci: [30.1, 95.4], budgetedCi: [20, 90],
     };
+    const counts = { passed: 0, total: 1, errors: 0, meanCompletionTokens: 10, hitMaxTokens: 0 };
+    job.results.categories.reason = { ...counts, pct: 0 };
+    job.results.categories.divergence = { ...counts, pct: null };
     job.results.warnings = [{ kind: "thinkingNotHonoured", category: "qa", rows: 4, reasoningRows: 2, truncated: 1 }];
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: job, history: [job], defaults });
     vi.mocked(getQualityBench).mockResolvedValue(job);
@@ -363,6 +366,7 @@ describe("QualityBenchDialog", () => {
     const text = dialog.textContent ?? "";
     expect(text).toContain("94.4");
     expect(text).toContain("95% CI 91.9–96.2");
+    expect(text).toContain("Mean of 2 category scores");
     expect(text).not.toContain("Partial run");
     expect(text).toContain("30.1–95.4");
     expect(text).toContain("coverage 80.0% · budgeted 60.0%");
