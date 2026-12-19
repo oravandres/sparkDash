@@ -43,8 +43,9 @@ export const SUITE_VERSION = 2;
  *      a restated instruction ('Answer: <final number>') is not read as an answer line
  *   5: math notation, shopping units and inline postscripts. Longer ds41-fast math and MMLU-Pro replies.
  *   6: unordered solution sets with integer multiples of square roots
+ *   7: interrupted streams are request errors, excluded from accuracy
  */
-export const SCORING_VERSION = 6;
+export const SCORING_VERSION = 7;
 /** Fixed `seed` field sent with every request (servers that honour it stay reproducible). */
 export const REQUEST_SEED = 1234;
 
@@ -964,9 +965,9 @@ export function longSizesForContext(sizes, contextLength) {
 const GENERATORS = { qa: genQa, tokenizer: genTokenizer, reason: genReason, arith: genArith, track: genTrack, gsm8k: genGsm8k, mmlu: genMmlu, mmlupro: genMmluPro, math500: genMath500, follow: genFollow };
 
 /**
- * @param {{ categories?: string[], longSizes?: number[], longItems?: number, backend?: string | null, contextLength?: number | null }} [opts]
+ * @param {{ categories?: string[], longSizes?: number[], longItems?: number, boundedThinking?: boolean, backend?: string | null, contextLength?: number | null }} [opts]
  */
-export function generateSuite({ categories = QUALITY_CATEGORIES, longSizes = [], longItems = 2, backend = null, contextLength = null } = {}) {
+export function generateSuite({ categories = QUALITY_CATEGORIES, longSizes = [], longItems = 2, boundedThinking = false, backend = null, contextLength = null } = {}) {
   const items = [];
   for (const cat of QUALITY_CATEGORIES) {
     if (!categories.includes(cat)) continue;
@@ -984,6 +985,19 @@ export function generateSuite({ categories = QUALITY_CATEGORIES, longSizes = [],
       if (backend === "ds41-fast" && contextLength >= 2 * DS41_REASONING_LIMIT &&
           (cat === "mmlupro" || cat === "math500")) {
         for (const item of generated) item.maxTokens = DS41_REASONING_LIMIT;
+      }
+      if (boundedThinking && backend === "ds41-fast" && contextLength >= 2 * DS41_REASONING_LIMIT) {
+        // Only the opt-in profile may spend an unused part of the output budget on a direct answer.
+        const limit = { qa: 512, tokenizer: 512, follow: 2048, mmlu: 4096 }[cat];
+        for (const item of generated) {
+          if (limit) {
+            item.thinking = true;
+            item.maxTokens = limit;
+          }
+          if (limit || cat === "mmlupro" || cat === "math500") {
+            item.answerReserve = Math.min(4096, item.maxTokens / 4);
+          }
+        }
       }
       items.push(...generated);
     }
@@ -1538,6 +1552,8 @@ export function summarize(rows) {
       c.scored += 1;
       if (r.ok) c.passed += 1;
     }
+    if (r.completionTokens === null) c.unknownUsage = true;
+    if (r.estimatedCompletionTokens != null) c.estimatedUsage = true;
     c.completionTokens += Number(r.completionTokens) || 0;
     if (r.finishReason === "length") c.hitMaxTokens += 1;
     if (r.category === "long") {
@@ -1569,7 +1585,7 @@ export function summarize(rows) {
       c.budgetedPct = null;
       c.ci = null;
       c.budgetedCi = null;
-      c.meanCompletionTokens = c.total ? Math.round(c.completionTokens / c.total) : 0;
+      c.meanCompletionTokens = c.unknownUsage ? null : c.total ? Math.round(c.completionTokens / c.total) : 0;
       delete c.completionTokens;
       c.divergence = divergenceRates(rows.filter((r) => r.category === "divergence"));
       continue;
@@ -1602,7 +1618,7 @@ export function summarize(rows) {
     c.budgetedCi = wilsonInterval(c.passed, ran);
     if (c.keysTotal) c.keysPct = Math.round((c.keysFound / c.keysTotal) * 1000) / 10;
     if (c.gradeTotal) c.gradePct = Math.round((c.gradeCorrect / c.gradeTotal) * 1000) / 10;
-    c.meanCompletionTokens = c.total ? Math.round(c.completionTokens / c.total) : 0;
+    c.meanCompletionTokens = c.unknownUsage ? null : c.total ? Math.round(c.completionTokens / c.total) : 0;
     delete c.completionTokens;
     if (c.pct != null) pcts.push(c.pct);
   }

@@ -668,4 +668,24 @@ describe("QualityBenchDialog", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("shows thinking on for qa, tokenizer, follow and mmlu cards when bounded thinking is opted in", async () => {
+    vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: null, history: [], defaults });
+    const { container, root } = render(
+      <QualityBenchDialog variant="page" sparkId="s1" llmPort={8888} modelId="m" contextLength={65536} engine="ds41-fast" onClose={() => {}} />
+    );
+    await flush();
+    const cardTag = (name: string) =>
+      [...container.querySelectorAll(".qsel-card")]
+        .find((c) => c.querySelector(".qsel-card__name")?.firstChild?.textContent === name)
+        ?.querySelector(".qsel-card__meta small")?.textContent ?? null;
+    const extra = ["QA", "Tokenizer", "Instruction following", "MMLU"];
+    expect(extra.map(cardTag)).toEqual([null, null, null, null]);
+    expect(cardTag("Reasoning")).toBe("thinking on");
+    const toggle = [...container.querySelectorAll("label.qrun__check")].find((l) => l.textContent?.includes("Bounded thinking"))?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => toggle.click());
+    expect(extra.map(cardTag)).toEqual(["thinking on", "thinking on", "thinking on", "thinking on"]);
+    expect(cardTag("Long-context recall")).toBeNull();
+    await act(async () => root.unmount());
+  });
 });

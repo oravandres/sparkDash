@@ -69,6 +69,47 @@ export function qualityRowUnscored(row) {
   if (!row.ok && row.finishReason === "length") return "truncated";
   return null;
 }
+// Suite 2 ships fixed question IDs. Keep this review list independent of model answers.
+const auditReasons = new Map([
+  ["mmlu-00442", "missingStatements"],
+  ["mmlupro-02879", "missingEnergy"],
+  ["mmlupro-10633", "trainTest"],
+  ["mmlupro-10458", "overflow"],
+  ["mmlupro-03656", "pressure"],
+  ["mmlu-13782", "spread"],
+  ["mmlu-13853", "genome"],
+]);
+
+export function qualityReviewReason(id, suiteVersion) {
+  return suiteVersion === 2 ? auditReasons.get(id) ?? null : null;
+}
+
+// A separate sensitivity analysis. Never change the published score, saved rows or answer keys.
+export function qualityAudit(items, suiteVersion) {
+  if (suiteVersion !== 2 || !items?.length) return null;
+  let excluded = 0, passed = 0, scored = 0;
+  const groups = new Map();
+  for (const row of items) {
+    if (row.category === "divergence" || row.category === "fidelity" || qualityRowUnscored(row)) continue;
+    if (qualityReviewReason(row.id, suiteVersion)) {
+      excluded++;
+      continue;
+    }
+    const group = groups.get(row.category) ?? { passed: 0, scored: 0 };
+    group.scored++;
+    scored++;
+    if (row.ok) {
+      group.passed++;
+      passed++;
+    }
+    groups.set(row.category, group);
+  }
+  if (!excluded || !scored) return null;
+  const scores = Array.from(groups.values(), g => Math.round(g.passed / g.scored * 1000));
+  const pct = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) / 10;
+  return { excluded, passed, scored, pct };
+}
+
 export const QUALITY_MAX_CONCURRENCY = 16;
 export const QUALITY_LABEL_MAX = 60;
 
@@ -357,6 +398,9 @@ function versionsOf(run) {
  */
 export function checkQualityComparable(a, b) {
   if (!a || !b) return { ok: true, reason: null };
+  if (!!a.config?.boundedThinking !== !!b.config?.boundedThinking) {
+    return { ok: false, reason: "These runs used different thinking policies." };
+  }
   const va = versionsOf(a);
   const vb = versionsOf(b);
   if (va.suite !== vb.suite) {

@@ -85,7 +85,7 @@ export function compareQualityOverall(
 ): QualityCompareOverall | null;
 
 export interface QualityComparable {
-  config?: { suiteVersion?: number; scoringVersion?: number } | null;
+  config?: { suiteVersion?: number; scoringVersion?: number; boundedThinking?: boolean } | null;
   results?: {
     categories?: Partial<
       Record<string, { passed: number; total: number; pct: number | null; coveragePct?: number | null; budgetedPct?: number | null }>
@@ -125,3 +125,10 @@ export function gradedBootstrapCi(
   rows: ReadonlyArray<{ category: string; gradeCorrect?: number; gradeTotal?: number; error?: string | null }>,
   category: string
 ): [number, number] | null;
+
+
+export function qualityReviewReason(id: string, suiteVersion?: number): "missingStatements" | "missingEnergy" | "trainTest" | "overflow" | "pressure" | "spread" | "genome" | null;
+export function qualityAudit(
+  items: Array<{ id: string; category: string; ok: boolean; finishReason?: string | null; error?: string | null }> | undefined,
+  suiteVersion?: number
+): { excluded: number; passed: number; scored: number; pct: number } | null;
