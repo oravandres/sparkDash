@@ -138,3 +138,16 @@ describe("WP1 statistics", () => {
     expect(compareQualityOverall(a, { config: { suiteVersion: 2 }, results: {} })).toBeNull();
   });
 });
+
+it("audits only pinned suite 2 questions and excludes passes and misses symmetrically", async () => {
+  const { qualityAudit, checkQualityComparable } = await import("./qualityBench.js");
+  const items = [
+    row("mmlu-00442", "mmlu", false), row("mmlu-13853", "mmlu", true),
+    row("mmlu-00124", "mmlu", true), row("mmlupro-11788", "mmlupro", false, { error: "timeout" }),
+    row("mmlupro-12026", "mmlupro", false, { finishReason: "length" }),
+    row("mmlupro-12345", "mmlupro", false), row("div-tool-01", "divergence", true),
+  ];
+  expect(qualityAudit(items, 2)).toMatchObject({ excluded: 2, pct: 50, passed: 1, scored: 2 });
+  expect(qualityAudit(items, 1)).toBeNull();
+  expect(checkQualityComparable({ config: { boundedThinking: true } }, { config: {} }).ok).toBe(false);
+});

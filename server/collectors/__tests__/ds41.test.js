@@ -94,7 +94,7 @@ test("ds41-fast gives the two long reasoning categories more output space", () =
   assert.deepEqual(limits("vllm"), { mmlupro: 6144, math500: 8192, gsm8k: 8192 });
   assert.deepEqual(limits("ds41-fast", 32768), limits("vllm"));
   assert.deepEqual(limits("ds41-fast", null), limits("vllm"));
-  assert.equal(SCORING_VERSION, 6);
+  assert.equal(SCORING_VERSION, 7);
 });
 
 test("math takes the full last answer, including intervals, coordinates and TeX", () => {

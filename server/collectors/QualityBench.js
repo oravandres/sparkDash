@@ -116,7 +116,7 @@ export function normalizeQualityOptions(raw = {}) {
   // Noise floor: every category runs again at the same settings, and twice more at concurrency 1
   // when the run is batched, so run-to-run and batch noise are measured beside the score.
   const noiseFloor = r.noiseFloor === true || r.noiseFloor === "true" || r.noiseFloor === 1;
-  return { categories, longSizes, longItems, concurrency, label, noiseFloor };
+  return { categories, longSizes, longItems, concurrency, label, noiseFloor, ...(r.boundedThinking === true ? { boundedThinking: true } : {}) };
 }
 
 /**
@@ -202,15 +202,27 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
   }, timeoutMs);
   const t0 = performance.now();
   try {
-    const result = await runStreamingRequest(
+    const request = (thinking, maxTokens) => runStreamingRequest(
       `${baseUrl}/v1/chat/completions`,
-      requestBody(modelId, item, prompt),
+      requestBody(modelId, { ...item, thinking, maxTokens }, prompt),
       ctrl.signal,
-      { collectContent: true, debug: true, retryOnThinking400: true, thinking: item.thinking, apiKey }
+      { collectContent: true, debug: true, retryOnThinking400: true, thinking, apiKey }
     );
+    const reserve = item.answerReserve || 0;
+    const first = await request(item.thinking, item.maxTokens - reserve);
+    // Never consult the key when deciding whether to use the reserve. A partial answer stands.
+    const fallback = Boolean(reserve && item.thinking && !ctrl.signal.aborted && !first.error &&
+      first.finishReason === "length" && !visibleAnswer(first.answer || "").trim());
+    const result = fallback ? await request(false, reserve) : first;
+    const attempts = fallback ? [first, result] : [first];
     const answer = String(result.answer || "");
-    const reasoning = String(result.reasoning || "");
-    const reasoningTokens = result.usage?.reasoningTokens;
+    const reasoning = attempts.map(r => r.reasoning || "").join("");
+    const reasoningTokens = attempts.every(r => r.usage?.reasoningTokens != null)
+      ? attempts.reduce((n, r) => n + r.usage.reasoningTokens, 0) : null;
+    const completionTokens = attempts.reduce((n, r) => n + r.completionTokens, 0);
+    const estimated = attempts.some(r => !(r.usage?.completionTokens > 0));
+    const interrupted = !result.finishReason && (!result.streamDone || !visibleAnswer(answer).trim());
+    const failed = timedOut || result.error || interrupted;
     const row = {
       id: item.id,
       category: item.category,
@@ -219,8 +231,10 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
       hash: replyHash(answer),
       maxTokens: item.maxTokens,
       finishReason: result.finishReason || null,
-      completionTokens: Number(result.usage?.completionTokens ?? result.completionTokens) || 0,
-      promptTokens: Number(result.usage?.promptTokens ?? result.prefillTokens) || 0,
+      completionTokens: estimated && failed ? null : completionTokens,
+      ...(estimated ? { estimatedCompletionTokens: completionTokens } : {}),
+      ...(fallback ? { answerFallback: true, answerReserve: reserve, firstFinishReason: first.finishReason } : {}),
+      promptTokens: attempts.reduce((n, r) => n + (r.usage?.promptTokens ?? r.prefillTokens), 0),
       // Reasoning as the server counted it (null when it reports none), and the reasoning text's
       // length, so a thinking-off category that still reasons is visible per row.
       reasoningTokens: Number.isFinite(reasoningTokens) ? reasoningTokens : null,
@@ -238,6 +252,10 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
     }
     if (result.error) {
       row.error = String(result.error);
+      return row;
+    }
+    if (interrupted) {
+      row.error = "Incomplete response stream (missing finish reason)";
       return row;
     }
     const s = scoreItem(item, answer);
@@ -779,6 +797,11 @@ export class QualityBenchManager {
     this._assertUnitFree(sparkId);
 
     const settings = normalizeQualityOptions(opts);
+    if (settings.boundedThinking && (backend !== "ds41-fast" || !(Number(contextLength) >= 65536))) {
+      const err = new Error("Bounded thinking requires ds41-fast with at least 65536 context tokens");
+      err.status = 400;
+      throw err;
+    }
     if (!settings.categories.length) {
       const err = new Error(`Select at least one category (${QUALITY_CATEGORIES.join(", ")})`);
       err.status = 400;
@@ -902,6 +925,13 @@ export class QualityBenchManager {
     }
     this._assertUnitFree(sparkId);
 
+    const backend = typeof opts?.backend === "string" && opts.backend.trim() ? opts.backend.trim() : record.engine?.record?.backend ?? null;
+    if (record.config?.boundedThinking && (backend !== "ds41-fast" || !(Number(record.config?.contextLength) >= 65536))) {
+      const err = new Error("Bounded thinking requires ds41-fast with at least 65536 context tokens");
+      err.status = 409;
+      throw err;
+    }
+
     const now = Date.now();
     const keep = (rows) => (Array.isArray(rows) ? rows.filter((r) => r && r.category !== "fidelity") : []);
     const passes = Array.isArray(record.results.passes)
@@ -940,7 +970,7 @@ export class QualityBenchManager {
       _fatal: null,
       _resume: null,
       _inFlight: 0,
-      _backend: typeof opts.backend === "string" && opts.backend.trim() ? opts.backend.trim() : record.engine?.record?.backend ?? null,
+      _backend: backend,
       _apiKey: opts.apiKey != null && String(opts.apiKey).trim() ? String(opts.apiKey).trim() : null,
       _resolveTarget: typeof opts.resolveTarget === "function" ? opts.resolveTarget : null,
       _closeTarget: null,
@@ -1127,6 +1157,7 @@ export class QualityBenchManager {
       const { run: longSizes, skipped } = longSizesForContext(job.config.longSizes, job.config.contextLength);
       job.results.skippedLongSizes = skipped;
       let items = generateSuite({
+        boundedThinking: job.config.boundedThinking,
         backend: job._backend,
         contextLength: job.config.contextLength,
         categories: job.config.categories,

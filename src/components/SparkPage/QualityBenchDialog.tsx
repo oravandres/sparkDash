@@ -60,6 +60,8 @@ import {
   checkQualityComparable,
   compareQualityRuns,
   qualityRowUnscored,
+  qualityReviewReason,
+  qualityAudit,
   type QualityCompareRow,
 } from "../../shared/qualityBench.js";
 import {
@@ -103,6 +105,7 @@ interface QualityBenchDialogProps {
 const CATEGORY_ITEMS: Record<Exclude<QualityCategory, "long">, number> = { qa: 150, reason: 200, arith: 200, track: 200, gsm8k: 188, mmlupro: 300, math500: 500, mmlu: 285, follow: 40, tokenizer: 44, fidelity: 9, divergence: 120 };
 /** Categories that run with thinking on (slow, many tokens). */
 const THINKING_CATEGORIES: readonly QualityCategory[] = ["reason", "arith", "track", "gsm8k", "mmlupro", "math500"];
+const BOUNDED_THINKING_CATEGORIES: readonly QualityCategory[] = ["qa", "tokenizer", "follow", "mmlu"];
 
 function useEscape(onClose: () => void, enabled: boolean) {
   useEffect(() => {
@@ -229,7 +232,9 @@ function categoryNotes(cat: QualityCategory, s: QualityCategorySummary, t: TFunc
     if (s.budgetedPct != null) notes.push(t("quality.categoryNotes.budgeted", { value: s.budgetedPct.toFixed(1) }));
   }
   if (cat === "reason" || cat === "arith" || cat === "track" || cat === "gsm8k" || cat === "mmlupro" || cat === "math500") {
-    notes.push(t("quality.categoryNotes.meanTokens", { value: s.meanCompletionTokens.toLocaleString() }));
+    if (s.meanCompletionTokens != null) {
+      notes.push(t("quality.categoryNotes.meanTokens", { value: (s.estimatedUsage ? "≈" : "") + s.meanCompletionTokens.toLocaleString() }));
+    }
     const limit = s.maxTokens != null ? " (" + s.maxTokens.toLocaleString() + ")" : "";
     notes.push(t("quality.categoryNotes.hitLimit", { value: s.hitMaxTokens }) + limit);
   }
@@ -953,6 +958,7 @@ function ScoreCard({
   const headline = useMemo(() => overallOf(job), [job]);
   const overall = headline.pct;
   const partial = jobProfile(job) === "custom";
+  const audit = useMemo(() => qualityAudit(job.results.items, job.config.suiteVersion), [job]);
   // Overall means over different category sets are not comparable: use the shared categories.
   const shared = compareJob ? sharedOverallDelta(job, compareJob) : null;
   const delta = shared?.delta ?? null;
@@ -971,6 +977,12 @@ function ScoreCard({
           </div>
         ) : (
           <Ring value={overall ?? 0} size={132} strokeWidth={11} labelSize={30} color={TIER_COLOR[qTier(overall)]} label={overall == null ? "—" : <>{overall.toFixed(1)}<span className="q-ring-pct">%</span></>} className="q-score__ring" />
+        )}
+        {job.config.boundedThinking && <span className="q-score__hint">{t("quality.boundedThinking")}</span>}
+        {audit && !partial && job.status === "completed" && (
+          <span className="q-score__hint" title={t("quality.auditHint")}>
+            {t("quality.audit", { pct: audit.pct.toFixed(1), n: audit.excluded, passed: audit.passed, scored: audit.scored })}
+          </span>
         )}
         {headline.ci && <span className="q-ci q-score__ci">{t("quality.ci")} {formatCi(headline.ci)}</span>}
         {partial && (
@@ -1152,6 +1164,15 @@ function DisagreementTable({ job, compareJob }: { job: QualityBenchJob; compareJ
 function ItemTable({ job }: { job: QualityBenchJob }) {
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
+  const reviewReasons = {
+    missingStatements: t("quality.review.missingStatements"),
+    missingEnergy: t("quality.review.missingEnergy"),
+    trainTest: t("quality.review.trainTest"),
+    overflow: t("quality.review.overflow"),
+    pressure: t("quality.review.pressure"),
+    spread: t("quality.review.spread"),
+    genome: t("quality.review.genome"),
+  };
   const [filter, setFilter] = useState<QualityCategory | "all" | "failed">("all");
   const items = job.results.items ?? [];
   const shown = items.filter((it) =>
@@ -1199,6 +1220,7 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
             <tbody>
               {shown.map((it) => {
                 const why = qualityRowUnscored(it);
+                const review = qualityReviewReason(it.id, job.config.suiteVersion);
                 return (
                   <tr key={it.id} className="border-t border-border align-top">
                     <td className="whitespace-nowrap py-1 pr-2 font-tabular text-muted">{it.id}</td>
@@ -1210,6 +1232,11 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
                     </td>
                     <td className="py-1 break-words text-text [overflow-wrap:anywhere]">
                       {it.error ? <span className="text-danger">{it.error}</span> : it.excerpt}
+                      {review && <span className="block text-xs text-muted">{t("quality.flagged")} · {reviewReasons[review]}</span>}
+                      {it.answerFallback && <span className="block text-xs text-muted">{t("quality.usedReserve", { n: it.answerReserve })}</span>}
+                      {it.estimatedCompletionTokens != null && <span className="block text-xs text-muted">{t("quality.estimatedTokens", { n: it.estimatedCompletionTokens })}</span>}
+                      {!it.error && !it.ok && !it.finishReason && it.reply === "" && !!it.reasoningChars &&
+                        <span className="block text-xs text-muted">{t("quality.missingFinish")}</span>}
                       {(it.detail || it.finishReason === "length" || (it.reasoningTokens ?? 0) > 0) && (
                         <span className="block text-[10px] text-muted">
                           {[
@@ -1369,6 +1396,8 @@ export function QualityBenchDialog({
   const [concurrency, setConcurrency] = useState(String(QUALITY_DEFAULT_CONCURRENCY));
   const [label, setLabel] = useState("");
   const [noiseFloor, setNoiseFloor] = useState(false);
+  const [boundedThinking, setBoundedThinking] = useState(false);
+  const canBound = engine === "ds41-fast" && (contextLength ?? 0) >= 65536 && !remoteTarget;
   const [job, setJob] = useState<QualityBenchJob | null>(null);
   const [history, setHistory] = useState<QualityBenchJob[]>([]);
   // WP4: other units' saved runs (compare targets) and the pinned references per model family.
@@ -1410,6 +1439,7 @@ export function QualityBenchDialog({
   }, []);
 
   const isRunning = job?.status === "running";
+  const boundedThinkingActive = isRunning ? Boolean(job?.config.boundedThinking) : canBound && boundedThinking;
   const { mounted, visible } = useModalPresence(open);
 
   useEscape(onClose, open && !starting && !isPage);
@@ -1664,6 +1694,7 @@ export function QualityBenchDialog({
         concurrency: conc,
         label: label.trim(),
         noiseFloor,
+        ...(canBound && boundedThinking ? { boundedThinking: true } : {}),
         modelId: modelId || undefined,
         ...(remoteTarget ? { host: remoteTarget.host, tls: remoteTarget.tls } : {}),
       });
@@ -1903,7 +1934,7 @@ export function QualityBenchDialog({
                             <span className="qsel-card__hint">{qualityCategoryHints[c]}</span>
                             <span className="qsel-card__meta">
                               {c === "long" ? t("quality.categoryPerSize", { value: Number(longItems) || 0 }) : t("quality.categoryItems", { value: items })}
-                              {THINKING_CATEGORIES.includes(c) ? <small>{t("quality.thinkingOn")}</small> : null}
+                              {THINKING_CATEGORIES.includes(c) || (boundedThinkingActive && BOUNDED_THINKING_CATEGORIES.includes(c)) ? <small>{t("quality.thinkingOn")}</small> : null}
                             </span>
                           </span>
                         </button>
@@ -2015,6 +2046,13 @@ export function QualityBenchDialog({
                     title={t("quality.concurrencyTitle")}
                   />
                 </label>
+                {canBound && (
+                  <label className="qrun__field qrun__check" title={t("quality.boundedHint")}>
+                    <input type="checkbox" checked={boundedThinkingActive} disabled={starting || isRunning}
+                      onChange={(e) => setBoundedThinking(e.target.checked)} />
+                    <span>{t("quality.boundedThinking")}</span>
+                  </label>
+                )}
                 <label className="qrun__field qrun__check" title={t("quality.noiseFloorTitle")}>
                   <input
                     type="checkbox"

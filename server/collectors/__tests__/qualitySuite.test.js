@@ -13,6 +13,7 @@ import {
   normalizeMathAnswer,
   scoreMath,
   SCORING_VERSION,
+  SUITE_VERSION,
   buildLongPrompt,
   followRuleName,
   generateSuite,
@@ -30,6 +31,7 @@ import {
   visibleAnswer,
 } from "../qualitySuite.js";
 import { QualityBenchManager, normalizeQualityOptions } from "../QualityBench.js";
+import { runStreamingRequest } from "../LlmStreaming.js";
 import { compareQualityRuns, mcnemarExactP, qualityRowUnscored } from "../../../src/shared/qualityBench.js";
 
 const ALL = ["qa", "reason", "arith", "track", "gsm8k", "mmlupro", "math500", "mmlu", "follow", "long", "tokenizer"];
@@ -917,4 +919,50 @@ test("datasets (WP6): Platinum labels, MMLU-Pro letters to J, MATH-500 canonical
   assert.equal(scoreMath({ expected: "5" }, "The answer is 5").ok, false);
   assert.equal(scoreMath({ expected: "5" }, "The answer is 5").labeled, false);
   assert.equal(normalizeMathAnswer("\\boxed{(1, 2)}"), "(1,2)");
+});
+
+test("resumeRun rejects a bounded thinking job when backend changes or is unknown", () => {
+  const { dir } = tmpManager();
+  const historyPath = path.join(dir, "hist.json");
+  const base = {
+    benchId: "b-bounded", sparkId: "s1", status: "failed", startedAt: 1, completedAt: 2,
+    config: { port: 8888, modelId: "m", contextLength: 65536, suiteVersion: SUITE_VERSION, scoringVersion: SCORING_VERSION, categories: ["qa"], longSizes: [], longItems: 2, concurrency: 1, label: "", boundedThinking: true },
+    progress: { done: 1, total: 10 },
+    results: { items: [{ id: "qa-fixed-01", category: "qa", ok: true }], categories: {}, overallPct: null, skippedLongSizes: [] },
+    engine: { record: { backend: "ds41-fast" }, capabilities: null },
+  };
+  fs.writeFileSync(historyPath, JSON.stringify({ s1: [base, { ...base, benchId: "b-no-eng", engine: null }] }));
+  const mgr = new QualityBenchManager(historyPath, path.join(dir, "active.json"));
+  const isReject = (err) => err.status === 409 && /bounded thinking/i.test(err.message);
+  assert.throws(() => mgr.resumeRun("s1", "b-bounded", { lanIp: "127.0.0.1", backend: "vllm" }), isReject);
+  assert.throws(() => mgr.resumeRun("s1", "b-no-eng", { lanIp: "127.0.0.1" }), isReject);
+  assert.equal(mgr.getHistory("s1").length, 2);
+  assert.equal(mgr.activeCount(), 0);
+});
+
+test("runStreamingRequest fails safely on malformed SSE error events", async () => {
+  const cases = [
+    "event: error\ndata: not-json-secret-payload\n\n",
+    "event: error\n\n",
+    'event: error\ndata: {"error":{"code":"timeout"}}\n\n',
+    "event: error\ndata: truncated-at-eof",
+  ];
+  let idx = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
+      res.end(cases[idx++]);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+    const body = { model: "m", messages: [{ role: "user", content: "hi" }], stream: true };
+    const got = [];
+    for (let i = 0; i < cases.length; i++) got.push((await runStreamingRequest(url, body, AbortSignal.timeout(5000))).error);
+    assert.deepEqual(got, ["LLM stream failed (server error)", "LLM stream failed (server error)", "LLM stream failed (timeout)", "LLM stream failed (server error)"]);
+  } finally {
+    server.close();
+  }
 });

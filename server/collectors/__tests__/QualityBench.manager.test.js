@@ -731,3 +731,68 @@ test("isResumable: not a completed run, not one from another suite or scoring ve
   assert.equal(isResumable({ ...base, progress: { done: 0, total: 10 } }), false);
   assert.equal(isResumable({ ...base, progress: { done: 10, total: 10 } }), false);
 });
+
+test("HTTP 200 stream errors and incomplete replies never earn credit or measured token counts", async () => {
+  const item = generateSuite({ categories: ["mmlupro"] })[0];
+  const frames = [
+    'event: error\ndata: {"error":{"code":"timeout","message":"private payload"}}\n\n',
+    '',
+    'data: [DONE]\n\n',
+  ];
+  const srv = await server((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const text = frames.length === 1 ? { reasoning_content: "thinking" } : { content: "Answer: " + item.expected };
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: text }] }) + '\n\n' + frames.shift());
+  });
+  try {
+    for (const reason of [/timeout/, /incomplete/i, /incomplete/i]) {
+      const row = await runQualityItem({ baseUrl: "http://127.0.0.1:" + srv.port, item });
+      assert.match(row.error, reason);
+      assert.doesNotMatch(row.error, /private payload/);
+      assert.equal(row.ok, false);
+      assert.equal(row.completionTokens, null);
+      assert.ok(row.estimatedCompletionTokens > 0);
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("bounded thinking reserves a direct answer only on an empty length cutoff", async () => {
+  const options = { categories: ["mmlupro", "tokenizer"], backend: "ds41-fast", contextLength: 1048576 };
+  const items = generateSuite({ ...options, boundedThinking: true });
+  const item = items.find(i => i.category === "mmlupro");
+  assert.equal(items.find(i => i.category === "tokenizer").thinking, true);
+  assert.equal(generateSuite(options).find(i => i.category === "tokenizer").thinking, false);
+  assert.equal(generateSuite({ ...options, backend: "vllm", boundedThinking: true }).find(i => i.category === "tokenizer").thinking, false);
+  const calls = [];
+  const srv = await server((req, res, body) => {
+    calls.push(body);
+    const step = calls.length;
+    const frame = {
+      choices: [{
+        delta: step === 1 ? { reasoning_content: "working" } : { content: "Answer: " + (step === 2 ? item.expected : "Z") },
+        finish_reason: step === 2 ? "stop" : "length",
+      }],
+      usage: { completion_tokens: step === 1 ? body.max_tokens : 3, prompt_tokens: 80 },
+    };
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end("data: " + JSON.stringify(frame) + "\n\ndata: [DONE]\n\n");
+  });
+  try {
+    const run = () => runQualityItem({ baseUrl: "http://127.0.0.1:" + srv.port, item });
+    const row = await run();
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(c => c.chat_template_kwargs.enable_thinking), [true, false]);
+    assert.deepEqual(calls[0].messages, calls[1].messages);
+    assert.equal(calls[0].max_tokens + calls[1].max_tokens, item.maxTokens);
+    assert.equal(row.ok, true);
+    assert.equal(row.answerFallback, true);
+    assert.equal(row.completionTokens, calls[0].max_tokens + 3);
+    assert.equal(row.promptTokens, 160);
+    assert.equal((await run()).ok, false);
+    assert.equal(calls.length, 3);
+  } finally {
+    await srv.close();
+  }
+});

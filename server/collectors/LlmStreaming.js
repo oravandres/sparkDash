@@ -614,6 +614,7 @@ async function runStreamingRequestOnce(
   let completionId = null;
   /** @type {string | null} */
   let finishReason = null;
+  let streamDone = false;
   let content = "";
   let reasoningContent = "";
   let answerContent = "";
@@ -653,10 +654,18 @@ async function runStreamingRequestOnce(
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    const failStream = async (reason = "server error") => {
+      await reader.cancel().catch(() => {});
+      throw new Error("LLM stream failed (" + reason + ")");
+    };
 
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+        if (/^event:\s*error\s*$/m.test(buffer)) await failStream();
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       // Normalize the accumulated buffer so CRLF split across chunks also works.
       buffer = buffer.replace(/\r\n/g, "\n");
@@ -666,14 +675,20 @@ async function runStreamingRequestOnce(
       while ((sep = buffer.indexOf("\n\n")) !== -1) {
         const rawEvent = buffer.slice(0, sep);
         buffer = buffer.slice(sep + 2);
+        const isErrorEvent = /^event:\s*error\s*$/m.test(rawEvent);
 
         for (const line of rawEvent.split("\n")) {
           const trimmed = line.trim();
           if (!trimmed.startsWith("data:")) continue;
           const data = trimmed.slice(5).trim();
-          if (!data || data === "[DONE]") continue;
+          if (data === "[DONE]") {
+            if (isErrorEvent) await failStream();
+            streamDone = true;
+            continue;
+          }
+          if (!data) continue;
 
-          if (debug) {
+          if (debug && !isErrorEvent) {
             sseEventCount += 1;
             if (firstSseDataPreview == null) {
               firstSseDataPreview = data.slice(0, 240);
@@ -684,9 +699,16 @@ async function runStreamingRequestOnce(
           try {
             json = JSON.parse(data);
           } catch {
+            if (isErrorEvent) await failStream();
             continue;
           }
 
+          // A stream can fail after a successful HTTP response. Avoid echoing provider payloads.
+          if (json?.error || json?.type === "error" || isErrorEvent) {
+            const code = json?.error?.code;
+            const reason = ["timeout", "cancelled", "engine_error"].includes(code) ? code : "server error";
+            await failStream(reason);
+          }
           if (debug && json.id && !completionId) completionId = String(json.id);
           if (json.model) model = json.model;
           if (json.usage && typeof json.usage === "object") {
@@ -758,6 +780,7 @@ async function runStreamingRequestOnce(
             }
           }
         }
+        if (isErrorEvent) await failStream();
       }
     }
   } catch (err) {
@@ -828,6 +851,7 @@ async function runStreamingRequestOnce(
     out.responseHeaders = responseHeaders;
     out.completionId = completionId;
     out.finishReason = finishReason;
+    out.streamDone = streamDone;
     out.usage = usage;
     out.sseEventCount = sseEventCount;
     out.firstSseDataPreview = firstSseDataPreview;

@@ -2547,6 +2547,7 @@ export interface QualityBenchConfig {
   label: string;
   /** WP0: the run repeats every category (and runs it serially when batched) to measure noise. */
   noiseFloor?: boolean;
+  boundedThinking?: boolean;
   /** WP1: "default" | "full" carry a headline overall; "custom" is a partial run. Absent on old runs. */
   profile?: "default" | "full" | "fidelity" | "custom";
   host?: string;
@@ -2614,7 +2615,11 @@ export interface QualityItemResult {
   hash: string;
   finishReason: string | null;
   maxTokens?: number;
-  completionTokens: number;
+  completionTokens: number | null;
+  estimatedCompletionTokens?: number;
+  answerFallback?: boolean;
+  answerReserve?: number;
+  firstFinishReason?: string;
   promptTokens: number;
   durationMs: number;
   error: string | null;
@@ -2695,7 +2700,9 @@ export interface QualityCategorySummary {
   fidelity?: QualityFidelitySummary;
   /** WP3, divergence only. */
   divergence?: QualityDivergenceSummary;
-  meanCompletionTokens: number;
+  meanCompletionTokens: number | null;
+  estimatedUsage?: boolean;
+  unknownUsage?: boolean;
   /** Actual request limit when all rows have the same budget. */
   maxTokens?: number;
   /** Every reply that hit max_tokens, whether or not it had answered by then. */
@@ -2863,6 +2870,7 @@ export interface StartQualityBenchRequest {
   concurrency?: number;
   label?: string;
   noiseFloor?: boolean;
+  boundedThinking?: boolean;
   modelId?: string | null;
   host?: string;
   tls?: boolean;
