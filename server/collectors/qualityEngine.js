@@ -16,6 +16,7 @@
 import { fetch as undiciFetch } from "undici";
 import { LLM_STREAM_AGENT } from "./LlmStreaming.js";
 import { engineRecordLine } from "../../src/shared/qualityBench.js";
+import { inspectPromptLogprobsRows, parsePromptLogprobs, tokenizePrompt } from "./qualityFidelity.js";
 
 const PROBE_TIMEOUT_MS = 20_000;
 const PROBE_PROMPT = "The quick brown fox jumps over the lazy dog.";
@@ -29,6 +30,10 @@ const OWNED_BY_ENGINES = new Set([
 
 const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : null);
 const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const probeSignal = (signal) => {
+  const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+};
 
 /**
  * @param {any} modelsJson the `/v1/models` body
@@ -83,12 +88,11 @@ async function postJson(fetchImpl, url, body, { apiKey = null, signal = null } =
   /** @type {Record<string, string>} */
   const headers = { "Content-Type": "application/json", Accept: "application/json" };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-  const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   const res = await fetchImpl(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    signal: probeSignal(signal),
     dispatcher: LLM_STREAM_AGENT,
   });
   const text = await res.text();
@@ -121,7 +125,8 @@ async function getJson(fetchImpl, url, { apiKey = null, signal = null } = {}) {
 
 /**
  * Does the engine score a prompt's tokens (`prompt_logprobs`)? Measured, not assumed.
- * Shape "openai-completions": vLLM/TensorFold, position 0 null, then `{ id: { logprob, rank, decoded_token } }`.
+ * Shape "openai-completions": vLLM/TensorFold (K >= 1) or observed-token-only engines such as
+ * ds41-fast (K = 0), position 0 null, then `{ id: { logprob, rank?, decoded_token? } }`.
  * @returns {Promise<object>} capability descriptor; `promptLogprobs` false carries `reason`.
  */
 export async function probePromptLogprobs(baseUrl, modelId, { apiKey = null, signal = null, fetchImpl = undiciFetch, cap = null, backend = null } = {}) {
@@ -134,50 +139,82 @@ export async function probePromptLogprobs(baseUrl, modelId, { apiKey = null, sig
     prompt_logprobs: k,
   });
   const out = { promptLogprobs: false, shape: null, reason: null, probedAt: Date.now() };
+  const advertised = num(cap);
+  const startK = advertised === 0 ? 0 : 1;
   let first;
   try {
-    first = await postJson(fetchImpl, `${baseUrl}/v1/completions`, body(1), { apiKey, signal });
+    first = await postJson(fetchImpl, `${baseUrl}/v1/completions`, body(startK), { apiKey, signal });
   } catch (err) {
     out.reason = `completions request failed: ${err?.message || err}`;
     return out;
   }
-  const choice = first.json?.choices?.[0];
-  const rows = choice?.prompt_logprobs;
   if (first.status === 404 && backend === "ds41-fast" && !first.json?.error) {
     out.reason = "This ds41-fast server does not expose the prompt token log probabilities required for Fidelity (/v1/completions).";
     return out;
   }
-  if (first.status !== 200) {
-    out.reason = `HTTP ${first.status}: ${first.json?.error?.message || first.text || "no body"}`;
+
+  let res = first;
+  let probedK = startK;
+  if (startK === 1 && (first.status === 400 || first.status === 422)) {
+    let zero;
+    try {
+      zero = await postJson(fetchImpl, `${baseUrl}/v1/completions`, body(0), { apiKey, signal });
+    } catch (err) {
+      out.reason = `prompt_logprobs=0 request failed: ${err?.message || err}`;
+      return out;
+    }
+    if (zero.status === 200 || (zero.status !== 400 && zero.status !== 422)) {
+      res = zero;
+      probedK = 0;
+    }
+  }
+
+  if (res.status !== 200) {
+    out.reason = `HTTP ${res.status}: ${res.json?.error?.message || res.text || "no body"}`;
     return out;
   }
+  const choice = res.json?.choices?.[0];
+  const rows = choice?.prompt_logprobs;
   if (!Array.isArray(rows)) {
     out.reason = "no prompt_logprobs in the reply";
     return out;
   }
-  const promptTokens = num(first.json?.usage?.prompt_tokens);
-  let actualIncluded = false;
-  let wellFormed = rows.length > 0;
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if (r == null) {
-      if (i !== 0) wellFormed = false;
-      continue;
-    }
-    if (typeof r !== "object" || Array.isArray(r)) {
-      wellFormed = false;
-      continue;
-    }
-    const entries = Object.values(r);
-    if (!entries.every((e) => e && typeof e === "object" && Number.isFinite(Number(e.logprob)))) wellFormed = false;
-    // K=1 plus the actual token: any row with two entries proves the actual token comes back even
-    // outside the top-K.
-    if (entries.length >= 2) actualIncluded = true;
-  }
+  const { wellFormed, actualIncluded } = inspectPromptLogprobsRows(rows);
   if (!wellFormed) {
     out.reason = "prompt_logprobs rows are not in the vLLM shape";
     return out;
   }
+
+  const promptTokens = num(res.json?.usage?.prompt_tokens);
+  if (probedK === 0) {
+    let ids = choice.prompt_token_ids;
+    if (ids === undefined || ids === null) {
+      try {
+        ids = await tokenizePrompt(fetchImpl, baseUrl, modelId, PROBE_PROMPT, { apiKey, signal: probeSignal(signal) });
+      } catch (err) {
+        out.reason = `tokenize request failed: ${err?.message || err}`;
+        return out;
+      }
+    }
+    const parsed = parsePromptLogprobs(rows, ids, 0);
+    if ("error" in parsed) {
+      out.reason = parsed.error;
+      return out;
+    }
+    out.promptLogprobs = true;
+    out.shape = "openai-completions";
+    out.positions = rows.length;
+    out.promptTokens = promptTokens;
+    out.aligned = promptTokens != null ? rows.length === promptTokens : null;
+    out.actualIncluded = true;
+    out.ranksIncluded = parsed.rank != null;
+    out.promptTokenIds = Array.isArray(choice?.prompt_token_ids);
+    out.exactMode = str(res.json?.exact_mode);
+    out.cap = 0;
+    out.capSource = advertised === 0 ? "advertised" : "probed";
+    return out;
+  }
+
   out.promptLogprobs = true;
   out.shape = "openai-completions";
   out.positions = rows.length;
@@ -185,9 +222,8 @@ export async function probePromptLogprobs(baseUrl, modelId, { apiKey = null, sig
   out.aligned = promptTokens != null ? rows.length === promptTokens : null;
   out.actualIncluded = actualIncluded;
   out.promptTokenIds = Array.isArray(choice?.prompt_token_ids);
-  out.exactMode = str(first.json?.exact_mode);
+  out.exactMode = str(res.json?.exact_mode);
   // The cap: trust an advertised one, else climb the ladder until a K answers.
-  const advertised = num(cap);
   if (advertised != null && advertised >= 1) {
     out.cap = advertised;
     out.capSource = "advertised";

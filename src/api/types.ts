@@ -2591,6 +2591,7 @@ export interface QualityEngineCapabilities {
   promptTokens?: number | null;
   aligned?: boolean | null;
   actualIncluded?: boolean;
+  ranksIncluded?: boolean;
   promptTokenIds?: boolean;
   exactMode?: string | null;
   cap?: number;
@@ -2660,7 +2661,7 @@ export interface QualityItemResult {
   nll?: number;
   ppl?: number;
   bitsPerByte?: number | null;
-  top1Pct?: number;
+  top1Pct?: number | null;
   longCorrect?: number;
   longTotal?: number;
   longStale?: number;
