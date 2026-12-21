@@ -342,6 +342,72 @@ describe("QualityBenchDialog", () => {
     await act(async () => root.unmount());
   });
 
+  it("WP2: an observed-only (K=0) fidelity run displays actual-tokens-only scope and marks unavailable top-K comparisons explicitly", async () => {
+    const fid0 = (benchId: string, nll: number) => {
+      const job = run(benchId, benchId, [true, true], "f0");
+      job.config.categories = ["fidelity"];
+      job.config.profile = "fidelity";
+      job.results.overallPct = null;
+      job.engine = {
+        probedAt: 1,
+        modelsReachable: true,
+        record: {
+          backend: "ds41-fast", modelId: "DeepSeek-V4.1-Flash-1214", ownedBy: "ds41", engineVersion: null, gitCommit: null, patches: null,
+          device: null, checkpoint: null, checkpointSha256: null, quantization: null, computeDtype: null, kvCacheDtype: null, tensorParallel: null,
+          contextLength: 1048576, speculative: null, tokenizerSha256: null, tokenizerName: null, promptBos: null, promptLogprobsCap: null, reasoning: null,
+        },
+        capabilities: { promptLogprobs: true, shape: "openai-completions", reason: null, probedAt: 1, cap: 0, capSource: "probed", actualIncluded: true, aligned: true },
+      };
+      job.results.fidelity = { corpusVersion: 1, corpusSha256: "9bb6", k: 0, docs: 2, sideFile: true };
+      job.results.categories = {
+        fidelity: {
+          passed: 2, total: 2, scored: 2, pct: null, errors: 0, meanCompletionTokens: 0, hitMaxTokens: 0, coveragePct: 100,
+          fidelity: { docs: 2, tokens: 8000, bytes: 30000, sumNll: nll * 8000, k: 0, nll, ppl: Math.exp(nll), bitsPerByte: (nll * 8000) / Math.LN2 / 30000 },
+        },
+      };
+      job.results.items = [
+        { id: "fid-prose-a", category: "fidelity", ok: true, excerpt: "", hash: "a", finishReason: null, completionTokens: 0, promptTokens: 5000, durationMs: 1, error: null, detail: null, docId: "prose-a", kind: "prose", lang: "en", k: 0, tokens: 5000, nll, ppl: Math.exp(nll), top1Pct: null },
+        { id: "fid-code-b", category: "fidelity", ok: true, excerpt: "", hash: "b", finishReason: null, completionTokens: 0, promptTokens: 3000, durationMs: 1, error: null, detail: null, docId: "code-b", kind: "code", lang: "js", k: 0, tokens: 3000, nll: nll + 0.1, ppl: Math.exp(nll + 0.1), top1Pct: null },
+      ];
+      return job;
+    };
+    const current = fid0("f0-cur", 1.225);
+    const reference = fid0("f0-ref", 1.2);
+    const { items: _i, ...refSummary } = reference.results;
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: current, history: [current, { ...reference, results: refSummary }], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(reference);
+    vi.mocked(getQualityFidelityCompare).mockResolvedValue({
+      a: "f0-cur", b: "f0-ref", comparable: true, reason: null, k: { a: 0, b: 0 }, tokens: 8000, matchedDocs: 2, mismatchedDocs: 0,
+      nllA: 1.225, nllB: 1.2, pplA: 3.404, pplB: 3.32, dNll: 0.025, dNllCi: [0.01, 0.04], top1AgreementPct: null, tailLossPct: null, divergence: null,
+      docs: [
+        { id: "fid-prose-a", tokens: 5000, match: true, dNll: 0.02, top1AgreementPct: null, tailLossPct: null, divergence: null, scoredTop: 0 },
+        { id: "fid-code-b", tokens: 3000, match: true, dNll: 0.0333, top1AgreementPct: null, tailLossPct: null, divergence: null, scoredTop: 0 },
+      ],
+    });
+    const { root } = render(
+      <QualityBenchDialog open sparkId="s1" llmPort={18000} modelId="DeepSeek-V4.1-Flash-1214" contextLength={1048576} onClose={() => {}} />
+    );
+    await flush();
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    let text = dialog.textContent ?? "";
+    expect(text).toContain("actual tokens only");
+    expect(text).not.toContain("K ≤ 0");
+    expect(text).not.toContain("top-0");
+    expect(dialog.querySelector(".q-fid__docs")?.textContent).not.toContain("0.0%");
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+    await act(async () => {
+      select.value = "f0-ref";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    await flush();
+    text = dialog.textContent ?? "";
+    expect(text).toContain("+0.0250");
+    expect(text).toContain("unavailable (no top-K)");
+    expect(dialog.querySelector(".q-quant")?.textContent).toContain("unavailable (no top-K)");
+    await act(async () => root.unmount());
+  });
+
   it("WP1: a named profile shows the overall with its interval, coverage columns and a thinking warning; a partial run shows none", async () => {
     const job = run("b-wp1", "wp1", [true, true, true, false], "x");
     job.config.profile = "default";

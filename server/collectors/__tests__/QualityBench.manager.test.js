@@ -433,6 +433,85 @@ test("WP2: a fidelity run scores the corpus, writes its side file and compares w
   }
 });
 
+test("WP2: an observed-only (prompt_logprobs=0) engine runs Fidelity with k=0, omits top-1/top-K and compares ΔNLL", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quality-mgr-fid0-"));
+  const mgr = new QualityBenchManager(path.join(dir, "hist.json"), path.join(dir, "active.json"), path.join(dir, "fid"));
+  const seenK = [];
+  const srv = await server(
+    (req, res, body) => {
+      if (req.url === "/tokenize") {
+        const n = Math.max(2, Math.min(40, Math.floor(body.prompt.length / 500)));
+        const tokens = Array.from({ length: n }, (_, i) => 1000 + i);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ tokens, count: tokens.length }));
+        return;
+      }
+      throw new Error(`unexpected route ${req.url}`);
+    },
+    {
+      completions: (req, res, body) => {
+        seenK.push(body.prompt_logprobs);
+        if (body.prompt_logprobs !== 0) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Only prompt_logprobs=0 (observed prompt token logprobs without top-k alternatives) is supported" } }));
+          return;
+        }
+        const n = Math.max(2, Math.min(40, Math.floor(body.prompt.length / 500)));
+        const rows = [null];
+        for (let i = 1; i < n; i++) rows.push({ [String(1000 + i)]: { logprob: -1.25 } });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ text: "a", prompt_logprobs: rows }], usage: { prompt_tokens: n } }));
+      },
+    }
+  );
+  try {
+    const job = mgr.start(startOpts(srv.port, { backend: "ds41-fast", categories: ["fidelity"] }));
+    await until(() => !mgr.activeBySpark.has("s1"), 30000);
+    const done = mgr.getJob(job.benchId);
+    assert.equal(done.status, "completed");
+    assert.equal(done.engine.capabilities.promptLogprobs, true);
+    assert.equal(done.engine.capabilities.cap, 0);
+    assert.equal(done.engine.capabilities.ranksIncluded, false);
+    assert.equal(done.results.items.length, 9);
+    assert.ok(done.results.items.every((r) => r.ok && r.category === "fidelity" && r.k === 0 && r.top1Pct === null));
+    assert.equal(done.results.fidelity.k, 0);
+    assert.equal(done.results.fidelity.sideFile, true);
+    assert.equal(done.results.categories.fidelity.fidelity.k, 0);
+    assert.equal(done.results.categories.fidelity.fidelity.nll, 1.25);
+    assert.deepEqual(seenK.slice(0, 2), [1, 0]);
+    assert.ok(seenK.slice(2).every((k) => k === 0));
+    const side = mgr.getFidelitySide(job.benchId);
+    assert.equal(side.k, 0);
+    assert.equal(Object.keys(side.docs).length, 9);
+    for (const d of Object.values(side.docs)) {
+      assert.equal(d.rank, undefined);
+      assert.equal(d.top, undefined);
+    }
+    const cmp = mgr.compareFidelityRuns("s1", job.benchId, job.benchId);
+    assert.equal(cmp.comparable, true);
+    assert.equal(cmp.dNll, 0);
+    assert.equal(cmp.matchedDocs, 9);
+    assert.equal(cmp.top1AgreementPct, null);
+    assert.equal(cmp.tailLossPct, null);
+    assert.equal(cmp.divergence, null);
+
+    // Persisted history summary and side file preserve k=0 and null top-1/top-K across manager reload.
+    const reloaded = new QualityBenchManager(path.join(dir, "hist.json"), path.join(dir, "active.json"), path.join(dir, "fid"));
+    const summary = reloaded.getHistorySummaries("s1")[0];
+    assert.equal(summary.results.fidelity.k, 0);
+    assert.equal(summary.results.fidelity.sideFile, true);
+    assert.equal(summary.results.categories.fidelity.fidelity.k, 0);
+    assert.equal(reloaded.getFidelitySide(job.benchId).k, 0);
+    const reloadedCmp = reloaded.compareFidelityRuns("s1", job.benchId, job.benchId);
+    assert.equal(reloadedCmp.comparable, true);
+    assert.deepEqual(reloadedCmp.k, { a: 0, b: 0 });
+    assert.equal(reloadedCmp.dNll, 0);
+    assert.equal(reloadedCmp.top1AgreementPct, null);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("WP2: an engine without prompt logprobs skips fidelity with a reason instead of failing the run", async () => {
   const { mgr } = tmpManager();
   const srv = await server((req, res) => {

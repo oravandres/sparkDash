@@ -171,6 +171,148 @@ test("probePromptLogprobs: refusals and foreign shapes say why, never throw", as
   assert.match(down.reason, /ECONNREFUSED/);
 });
 
+test("probePromptLogprobs: falls back to prompt_logprobs=0 when K=1 is rejected and verifies actual tokens via /tokenize", async () => {
+  const probeIds = [671, 4787, 13769, 46012, 54994, 1060, 270, 41638, 6397, 16];
+  const zeroRows = [null, ...probeIds.slice(1).map((id, idx) => ({ [String(id)]: { logprob: -0.5 - idx * 0.1 } }))];
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ path: new URL(url).pathname, body });
+    if (url.endsWith("/tokenize")) {
+      assert.equal(body.add_special_tokens, false);
+      return jsonResponse(200, { tokens: probeIds });
+    }
+    if (body.prompt_logprobs === 1) {
+      return jsonResponse(400, {
+        error: { message: "Only prompt_logprobs=0 (observed prompt token logprobs without top-k alternatives) is supported" },
+      });
+    }
+    if (body.prompt_logprobs === 0) {
+      return jsonResponse(200, { choices: [{ text: " The", prompt_logprobs: zeroRows }], usage: { prompt_tokens: probeIds.length } });
+    }
+    throw new Error(`unexpected prompt_logprobs=${body.prompt_logprobs}`);
+  };
+  const cap = await probePromptLogprobs("http://x", "DeepSeek-V4.1-Flash-1214", { fetchImpl, backend: "ds41-fast" });
+  assert.equal(cap.promptLogprobs, true);
+  assert.equal(cap.shape, "openai-completions");
+  assert.equal(cap.cap, 0);
+  assert.equal(cap.capSource, "probed");
+  assert.equal(cap.actualIncluded, true);
+  assert.equal(cap.ranksIncluded, false);
+  assert.equal(cap.promptTokenIds, false);
+  assert.equal(cap.aligned, true);
+  assert.equal(cap.positions, probeIds.length);
+  assert.deepEqual(calls.map((c) => [c.path, c.body.prompt_logprobs]), [
+    ["/v1/completions", 1],
+    ["/v1/completions", 0],
+    ["/tokenize", undefined],
+  ]);
+
+  // Advertised cap=0 probes prompt_logprobs=0 directly without trying K=1.
+  const advCalls = [];
+  const advCap = await probePromptLogprobs("http://x", "m", {
+    cap: 0,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      advCalls.push({ path: new URL(url).pathname, k: body.prompt_logprobs });
+      return jsonResponse(200, {
+        choices: [{ text: " a", prompt_logprobs: zeroRows, prompt_token_ids: probeIds }],
+        usage: { prompt_tokens: probeIds.length },
+      });
+    },
+  });
+  assert.equal(advCap.promptLogprobs, true);
+  assert.equal(advCap.cap, 0);
+  assert.equal(advCap.capSource, "advertised");
+  assert.equal(advCap.promptTokenIds, true);
+  assert.deepEqual(advCalls, [{ path: "/v1/completions", k: 0 }]);
+});
+
+test("probePromptLogprobs: fails closed on empty rows, non-numeric logprobs, non-id keys and unverifiable K=0", async () => {
+  const emptyRow = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async () => jsonResponse(200, { choices: [{ prompt_logprobs: [null, {}, {}] }], usage: { prompt_tokens: 3 } }),
+  });
+  assert.equal(emptyRow.promptLogprobs, false);
+
+  const nullLogprob = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async () => jsonResponse(200, { choices: [{ prompt_logprobs: [null, { 1: { logprob: null } }] }], usage: { prompt_tokens: 2 } }),
+  });
+  assert.equal(nullLogprob.promptLogprobs, false);
+
+  const nonIdKey = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async () => jsonResponse(200, { choices: [{ prompt_logprobs: [null, { fox: { logprob: -0.5 } }] }], usage: { prompt_tokens: 2 } }),
+  });
+  assert.equal(nonIdKey.promptLogprobs, false);
+
+  // K=0 without prompt_token_ids and without /tokenize must fail closed.
+  const noTok = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/tokenize")) return jsonResponse(404, {});
+      const k = JSON.parse(init.body).prompt_logprobs;
+      if (k === 1) return jsonResponse(400, { error: { message: "Only prompt_logprobs=0 is supported" } });
+      return jsonResponse(200, { choices: [{ prompt_logprobs: [null, { 42: { logprob: -1 } }] }], usage: { prompt_tokens: 2 } });
+    },
+  });
+  assert.equal(noTok.promptLogprobs, false);
+  assert.match(noTok.reason, /token ids unavailable/i);
+
+  // K=0 whose returned token id does not match /tokenize (e.g. top-1 instead of actual token) must fail closed.
+  const wrongTok = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/tokenize")) return jsonResponse(200, { tokens: [10, 20] });
+      const k = JSON.parse(init.body).prompt_logprobs;
+      if (k === 1) return jsonResponse(400, { error: { message: "Only prompt_logprobs=0 is supported" } });
+      return jsonResponse(200, { choices: [{ prompt_logprobs: [null, { 999: { logprob: -0.1 } }] }], usage: { prompt_tokens: 2 } });
+    },
+  });
+  assert.equal(wrongTok.promptLogprobs, false);
+  assert.match(wrongTok.reason, /actual token \(id 20\) is missing/);
+
+  // K=0 fallback 5xx and timeout/network errors are reported directly rather than hidden behind K=1's 400.
+  const zero503 = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async (_url, init) => {
+      const k = JSON.parse(init.body).prompt_logprobs;
+      if (k === 1) return jsonResponse(400, { error: { message: "Only prompt_logprobs=0 is supported" } });
+      return jsonResponse(503, { error: { message: "backend overloaded" } });
+    },
+  });
+  assert.equal(zero503.promptLogprobs, false);
+  assert.match(zero503.reason, /HTTP 503: backend overloaded/);
+
+  const zeroTimeout = await probePromptLogprobs("http://x", "m", {
+    fetchImpl: async (_url, init) => {
+      const k = JSON.parse(init.body).prompt_logprobs;
+      if (k === 1) return jsonResponse(400, { error: { message: "Only prompt_logprobs=0 is supported" } });
+      throw new Error("The operation was aborted due to timeout");
+    },
+  });
+  assert.equal(zeroTimeout.promptLogprobs, false);
+  assert.match(zeroTimeout.reason, /prompt_logprobs=0 request failed:.*timeout/i);
+
+  // /tokenize during K=0 probe receives a bounded timeout signal and respects parent abort.
+  const parent = new AbortController();
+  let tokSignal = null;
+  const aborted = await probePromptLogprobs("http://x", "m", {
+    signal: parent.signal,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/tokenize")) {
+        tokSignal = init.signal;
+        assert.ok(tokSignal instanceof AbortSignal);
+        assert.notEqual(tokSignal, parent.signal, "must combine parent signal with probe timeout");
+        parent.abort();
+        assert.equal(tokSignal.aborted, true);
+        throw new Error("aborted");
+      }
+      const k = JSON.parse(init.body).prompt_logprobs;
+      if (k === 1) return jsonResponse(400, { error: { message: "Only prompt_logprobs=0 is supported" } });
+      return jsonResponse(200, { choices: [{ prompt_logprobs: [null, { 20: { logprob: -0.5 } }] }], usage: { prompt_tokens: 2 } });
+    },
+  });
+  assert.ok(tokSignal);
+  assert.equal(aborted.promptLogprobs, false);
+  assert.match(aborted.reason, /tokenize request failed: aborted/);
+});
+
 test("probeEngine: record from /v1/models plus TensorFold's /health, capabilities from the probe", async () => {
   const urls = [];
   const fetchImpl = async (url, init = {}) => {

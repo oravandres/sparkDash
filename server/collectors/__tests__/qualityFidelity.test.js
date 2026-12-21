@@ -53,6 +53,8 @@ test("fidelityK: the default, capped by the engine", () => {
   assert.equal(fidelityK(null), 20);
   assert.equal(fidelityK({ cap: 128 }), 20);
   assert.equal(fidelityK({ cap: 5 }), 5);
+  assert.equal(fidelityK({ cap: 0 }), 0);
+  assert.equal(fidelityK({ cap: -1 }), 20);
 });
 
 test("parsePromptLogprobs lines ids up with the rows, with and without an engine BOS", () => {
@@ -155,4 +157,62 @@ test("compareFidelity: ΔNLL with a document bootstrap, agreement, tail loss, di
   assert.equal(compareFidelity(a, a).top1AgreementPct, 100);
   assert.equal(compareFidelity(a, a).tailLossPct, 0);
   assert.equal(compareFidelity(a, a).divergence, 0);
+});
+
+test("observed-only prompt_logprobs=0 scores exact NLL without fabricating top-1 or top-K and fails closed on malformed rows", async () => {
+  const ids = [5, 6, 7, 8];
+  const zeroRows = [null, { 6: { logprob: -0.5 } }, { 7: { logprob: -1.5 } }, { 8: { logprob: -1.0 } }];
+  const parsed = parsePromptLogprobs(zeroRows, ids, 0);
+  assert.deepEqual(parsed.ids, [6, 7, 8]);
+  assert.deepEqual(parsed.lp, [-0.5, -1.5, -1.0]);
+  assert.equal(parsed.rank, null);
+  assert.equal(parsed.top, null);
+
+  // Malformed rows must fail closed rather than coerce null/empty values to 0.
+  assert.match(parsePromptLogprobs([null, { 6: { logprob: null } }], [5, 6], 0).error, /missing/);
+  assert.match(parsePromptLogprobs([null, {}], [5, 6], 0).error, /no distribution/);
+  assert.match(parsePromptLogprobs(zeroRows, ids, -1).error, /invalid top-K/);
+  assert.match(parsePromptLogprobs([null, { 6: { logprob: -0.5 }, bad: { logprob: -1 } }], [5, 6], 0).error, /malformed/);
+
+  const item = { id: "fid-x", docId: "x", kind: "prose", lang: "en", prompt: "a b c d", chars: 7, bytes: 7, docSha256: "abc" };
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith("/tokenize")) return jsonResponse(200, { tokens: ids });
+    const body = JSON.parse(init.body);
+    assert.equal(body.prompt_logprobs, 0);
+    return jsonResponse(200, { choices: [{ text: " e", prompt_logprobs: zeroRows }], usage: { prompt_tokens: 4 } });
+  };
+  const { row, side } = await runFidelityItem({ baseUrl: "http://x", modelId: "m", item, k: 0, fetchImpl });
+  assert.equal(row.ok, true);
+  assert.equal(row.k, 0);
+  assert.equal(row.tokens, 3);
+  assert.equal(row.sumNll, 3);
+  assert.equal(row.nll, 1);
+  assert.equal(row.top1Pct, null);
+  assert.doesNotMatch(row.detail, /top-1/);
+  assert.match(row.detail, /actual tokens only/);
+  assert.deepEqual(side, { ids: [6, 7, 8], lp: [-0.5, -1.5, -1.0] });
+});
+
+test("compareFidelity pairs K=0 runs on exact ΔNLL while leaving top-K metrics null and rejecting malformed side data", () => {
+  const a0 = { k: 0, corpusSha256: "c", docs: { d1: { ids: [10, 11, 12], lp: [-1.0, -1.2, -0.8] }, d2: { ids: [20, 21], lp: [-2.0, -2.0] } } };
+  const b0 = { k: 0, corpusSha256: "c", docs: { d1: { ids: [10, 11, 12], lp: [-0.9, -1.0, -0.8] }, d2: { ids: [20, 21], lp: [-2.0, -2.0] } } };
+  const cmp0 = compareFidelity(a0, b0);
+  assert.equal(cmp0.comparable, true);
+  assert.deepEqual(cmp0.k, { a: 0, b: 0 });
+  assert.equal(cmp0.dNll, 0.06);
+  assert.equal(cmp0.top1AgreementPct, null);
+  assert.equal(cmp0.tailLossPct, null);
+  assert.equal(cmp0.divergence, null);
+
+  // Even if stray top entries sit on a k=0 side file, top-K comparison must stay null.
+  const forgedTop = { ...a0, docs: { d1: { ...a0.docs.d1, top: [[[10, -1.0]], [[11, -1.2]], [[12, -0.8]]] } } };
+  const cmpForged = compareFidelity(forgedTop, forgedTop);
+  assert.equal(cmpForged.comparable, true);
+  assert.equal(cmpForged.top1AgreementPct, null);
+  assert.equal(cmpForged.tailLossPct, null);
+  assert.equal(cmpForged.divergence, null);
+
+  // Malformed side files fail closed instead of emitting NaN.
+  assert.equal(compareFidelity({ k: 0, corpusSha256: "c", docs: { d1: { ids: [], lp: [] } } }, b0).comparable, false);
+  assert.equal(compareFidelity({ k: 0, corpusSha256: "c", docs: { d1: { ids: [10, 11], lp: [-1] } } }, { k: 0, corpusSha256: "c", docs: { d1: { ids: [10, 11], lp: [-1] } } }).comparable, false);
 });

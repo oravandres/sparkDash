@@ -33,11 +33,14 @@ const CHARS_PER_TOKEN = 3;
 const BOOTSTRAP_REPS = 1000;
 
 const num = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : null);
+const finiteNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const positiveInt = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 1 ? v : null);
+const parseTokenId = (tid) => (/^\d+$/.test(tid) && Number.isSafeInteger(Number(tid)) ? Number(tid) : null);
 
-/** The K to request: the default, or the engine's cap when that is lower. */
+/** The K to request: the default, or the engine's cap when that is lower (including 0 for observed-token-only engines). */
 export function fidelityK(capabilities) {
   const cap = num(capabilities?.cap);
-  return cap != null && cap >= 1 ? Math.min(FIDELITY_DEFAULT_K, cap) : FIDELITY_DEFAULT_K;
+  return cap != null && cap >= 0 ? Math.min(FIDELITY_DEFAULT_K, Math.floor(cap)) : FIDELITY_DEFAULT_K;
 }
 
 /** Per-item timeout: a long prefill plus a minute. */
@@ -61,55 +64,102 @@ async function postJson(fetchImpl, url, body, { apiKey, signal }) {
 }
 
 /**
- * Token ids for the prompt when the reply does not carry them: vLLM's `/tokenize`. null when the
- * engine has no such route.
+ * Validate a `prompt_logprobs` array shape: at least 2 positions (position 0 null or valid object,
+ * scored positions non-empty plain objects with integer token-ID keys and finite numeric logprobs).
  */
-async function tokenizeFallback(fetchImpl, baseUrl, modelId, prompt, opts) {
-  try {
-    const r = await postJson(fetchImpl, `${baseUrl}/tokenize`, { model: modelId || undefined, prompt, add_special_tokens: false }, opts);
-    const ids = r.json?.tokens;
-    return r.status === 200 && Array.isArray(ids) && ids.every((t) => Number.isInteger(t)) ? ids : null;
-  } catch {
-    return null;
+export function inspectPromptLogprobsRows(rows) {
+  if (!Array.isArray(rows) || rows.length < 2) return { wellFormed: false, actualIncluded: false };
+  let actualIncluded = false;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r == null) {
+      if (i !== 0) return { wellFormed: false, actualIncluded: false };
+      continue;
+    }
+    if (typeof r !== "object" || Array.isArray(r)) return { wellFormed: false, actualIncluded: false };
+    const entries = Object.entries(r);
+    if (!entries.length) return { wellFormed: false, actualIncluded: false };
+    for (const [tid, e] of entries) {
+      if (parseTokenId(tid) == null || !e || typeof e !== "object" || Array.isArray(e) || finiteNum(e.logprob) == null) {
+        return { wellFormed: false, actualIncluded: false };
+      }
+    }
+    if (entries.length >= 2) actualIncluded = true;
   }
+  return { wellFormed: true, actualIncluded };
+}
+
+/**
+ * Token ids for the prompt when the reply does not carry them: vLLM/ds41-fast `/tokenize`.
+ * Returns null when the route is absent or returns a malformed payload; throws on transport/timeout
+ * failures and 5xx responses so callers report the actual error rather than "no /tokenize route".
+ */
+export async function tokenizePrompt(fetchImpl, baseUrl, modelId, prompt, opts) {
+  const r = await postJson(fetchImpl, `${baseUrl}/tokenize`, { model: modelId || undefined, prompt, add_special_tokens: false }, opts);
+  if (r.status === 404 || r.status === 405 || r.status === 501) return null;
+  if (r.status !== 200) throw new Error(`HTTP ${r.status}: ${r.json?.error?.message || r.text || "no body"}`);
+  const ids = r.json?.tokens;
+  return Array.isArray(ids) && ids.length > 0 && ids.every((t) => Number.isInteger(t)) ? ids : null;
 }
 
 /**
  * Turn a vLLM-shaped `prompt_logprobs` reply into per-position arrays. Position 0 has no
  * distribution; `ids` must line up with the rows (with or without a BOS the engine added).
- * @returns {{ ids: number[], lp: number[], rank: number[], top: Array<Array<[number, number]>> } | { error: string }}
+ * When `k === 0`, only the observed prompt token logprob is extracted (`top` is null); when
+ * ranks are missing or invalid, `rank` is null rather than fabricated zeros.
+ * @returns {{ ids: number[], lp: number[], rank: number[] | null, top: Array<Array<[number, number]>> | null } | { error: string }}
  */
 export function parsePromptLogprobs(rows, ids, k) {
   if (!Array.isArray(rows) || rows.length < 2) return { error: "no prompt_logprobs rows" };
-  if (!Array.isArray(ids)) return { error: "token ids unavailable: the engine returned neither prompt_token_ids nor a /tokenize route" };
+  if (rows[0] != null && (typeof rows[0] !== "object" || Array.isArray(rows[0]))) {
+    return { error: "position 0 is malformed" };
+  }
+  if (ids === null || ids === undefined) return { error: "token ids unavailable: the engine returned neither prompt_token_ids nor a /tokenize route" };
+  if (!Array.isArray(ids) || !ids.every((t) => Number.isInteger(t))) return { error: "token ids are malformed" };
   // rows.length === ids.length: ids cover every position (BOS included when the engine added one).
   // rows.length === ids.length + 1: the engine prepended a token the tokenizer did not report.
   let offset;
   if (ids.length === rows.length) offset = 0;
   else if (ids.length + 1 === rows.length) offset = 1;
   else return { error: `token ids (${ids.length}) do not line up with the ${rows.length} scored positions` };
+  if (k !== undefined && (!Number.isInteger(k) || k < 0)) return { error: `invalid top-K value (${k})` };
+  const wantTop = k ?? FIDELITY_DEFAULT_K;
   const outIds = [];
   const lp = [];
   const rank = [];
   const top = [];
+  let allRanksValid = true;
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     const id = ids[i - offset];
-    if (!row || typeof row !== "object") return { error: `position ${i} carries no distribution` };
-    const actual = row[String(id)];
-    if (!actual || !Number.isFinite(Number(actual.logprob))) return { error: `the actual token (id ${id}) is missing from position ${i}` };
+    if (!row || typeof row !== "object" || Array.isArray(row)) return { error: `position ${i} carries no distribution` };
+    const entries = Object.entries(row);
+    if (!entries.length) return { error: `position ${i} carries no distribution` };
+    const actual = Object.hasOwn(row, String(id)) ? row[String(id)] : null;
+    const actualLp = finiteNum(actual?.logprob);
+    if (!actual || typeof actual !== "object" || Array.isArray(actual) || actualLp == null) {
+      return { error: `the actual token (id ${id}) is missing from position ${i}` };
+    }
+    const parsedEntries = [];
+    for (const [tid, e] of entries) {
+      const parsedTid = parseTokenId(tid);
+      const l = finiteNum(e?.logprob);
+      if (parsedTid == null || !e || typeof e !== "object" || Array.isArray(e) || l == null) {
+        return { error: `position ${i} carries malformed prompt_logprobs entries` };
+      }
+      parsedEntries.push([parsedTid, l]);
+    }
     outIds.push(id);
-    lp.push(Number(actual.logprob));
-    rank.push(num(actual.rank) ?? 0);
-    const alts = Object.entries(row)
-      .map(([tid, e]) => [Number(tid), Number(e?.logprob)])
-      .filter(([tid, l]) => Number.isInteger(tid) && Number.isFinite(l))
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, k)
-      .map(([tid, l]) => [tid, Math.round(l * 10000) / 10000]);
-    top.push(alts);
+    lp.push(actualLp);
+    const rk = positiveInt(actual.rank);
+    if (rk == null) allRanksValid = false;
+    rank.push(rk);
+    if (wantTop > 0) {
+      parsedEntries.sort((a, b) => b[1] - a[1]);
+      top.push(parsedEntries.slice(0, wantTop).map(([tid, l]) => [tid, Math.round(l * 10000) / 10000]));
+    }
   }
-  return { ids: outIds, lp, rank, top };
+  return { ids: outIds, lp, rank: allRanksValid ? rank : null, top: wantTop > 0 ? top : null };
 }
 
 /**
@@ -141,6 +191,10 @@ export async function runFidelityItem({ baseUrl, modelId, item, k = FIDELITY_DEF
     bytes: item.bytes,
     k,
   };
+  if (!Number.isInteger(k) || k < 0) {
+    row.error = `invalid top-K value (${k})`;
+    return { row, side: null };
+  }
   try {
     const r = await postJson(
       fetchImpl,
@@ -159,8 +213,7 @@ export async function runFidelityItem({ baseUrl, modelId, item, k = FIDELITY_DEF
       row.error = "the reply carries no prompt_logprobs";
       return { row, side: null };
     }
-    let ids = Array.isArray(choice.prompt_token_ids) ? choice.prompt_token_ids : null;
-    if (!ids) ids = await tokenizeFallback(fetchImpl, baseUrl, modelId, item.prompt, { apiKey, signal });
+    const ids = choice.prompt_token_ids ?? await tokenizePrompt(fetchImpl, baseUrl, modelId, item.prompt, { apiKey, signal });
     const parsed = parsePromptLogprobs(rows, ids, k);
     if ("error" in parsed) {
       row.error = parsed.error;
@@ -175,10 +228,21 @@ export async function runFidelityItem({ baseUrl, modelId, item, k = FIDELITY_DEF
     row.nll = Math.round((sumNll / n) * 10000) / 10000;
     row.ppl = Math.round(Math.exp(sumNll / n) * 1000) / 1000;
     row.bitsPerByte = item.bytes ? Math.round((sumNll / Math.LN2 / item.bytes) * 10000) / 10000 : null;
-    row.top1Pct = Math.round((parsed.rank.filter((rk) => rk === 1).length / n) * 1000) / 10;
+    row.top1Pct = parsed.rank ? Math.round((parsed.rank.filter((rk) => rk === 1).length / n) * 1000) / 10 : null;
     row.excerpt = `NLL ${row.nll.toFixed(3)} · ppl ${row.ppl.toFixed(2)} · ${n.toLocaleString("en-US")} tokens`;
-    row.detail = `${item.kind} · ${item.lang} · top-1 ${row.top1Pct}% · K ${k}`;
-    return { row, side: { ids: parsed.ids, lp: parsed.lp.map((v) => Math.round(v * 10000) / 10000), rank: parsed.rank, top: parsed.top } };
+    row.detail = [
+      item.kind,
+      item.lang,
+      row.top1Pct != null ? `top-1 ${row.top1Pct}%` : null,
+      k > 0 ? `K ${k}` : "actual tokens only",
+    ].filter(Boolean).join(" · ");
+    const side = {
+      ids: parsed.ids,
+      lp: parsed.lp.map((v) => Math.round(v * 10000) / 10000),
+      ...(parsed.rank ? { rank: parsed.rank } : {}),
+      ...(parsed.top ? { top: parsed.top } : {}),
+    };
+    return { row, side };
   } catch (err) {
     row.durationMs = round2(performance.now() - t0);
     row.error = timeout.aborted && !abortSignal?.aborted ? `Timed out after ${Math.round(timeoutMs / 1000)}s` : err?.message || String(err);
@@ -259,11 +323,24 @@ export function compareFidelity(a, b) {
   if (a.corpusSha256 && b.corpusSha256 && a.corpusSha256 !== b.corpusSha256) {
     return { comparable: false, reason: "the runs scored different corpus versions" };
   }
+  const validDoc = (d) =>
+    d &&
+    typeof d === "object" &&
+    Array.isArray(d.ids) &&
+    Array.isArray(d.lp) &&
+    d.lp.length > 0 &&
+    d.ids.length === d.lp.length &&
+    d.ids.every((v) => Number.isInteger(v)) &&
+    d.lp.every((v) => finiteNum(v) != null);
+  const allowTop = (a.k == null || a.k > 0) && (b.k == null || b.k > 0);
   const docs = [];
   let mismatched = 0;
   for (const [id, da] of Object.entries(a.docs || {})) {
     const db = b.docs?.[id];
     if (!db) continue;
+    if (!validDoc(da) || !validDoc(db)) {
+      return { comparable: false, reason: "fidelity side data is malformed" };
+    }
     const n = da.lp.length;
     const match = n === db.lp.length && da.ids.length === db.ids.length && da.ids.every((v, i) => v === db.ids[i]);
     if (!match) {
@@ -280,8 +357,8 @@ export function compareFidelity(a, b) {
     for (let i = 0; i < n; i++) {
       sumA -= da.lp[i];
       sumB -= db.lp[i];
-      const ta = da.top?.[i];
-      const tb = db.top?.[i];
+      const ta = allowTop ? da.top?.[i] : null;
+      const tb = allowTop ? db.top?.[i] : null;
       if (!ta?.length || !tb?.length) continue;
       if (ta[0][0] === tb[0][0]) top1 += 1;
       const inA = new Map(ta);

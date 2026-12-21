@@ -1169,8 +1169,8 @@ export class QualityBenchManager {
       const fidelityItems = items.filter((it) => it.category === "fidelity");
       if (fidelityItems.length) {
         const cap = job.engine?.capabilities;
-        if (cap && cap.promptLogprobs === false) {
-          job.results.fidelityUnsupported = cap.reason || "the engine returns no prompt log-probabilities";
+        if (!cap || cap.promptLogprobs !== true) {
+          job.results.fidelityUnsupported = cap?.reason || "the engine returns no prompt log-probabilities";
           items = items.filter((it) => it.category !== "fidelity");
         } else {
           const k = fidelityK(cap);

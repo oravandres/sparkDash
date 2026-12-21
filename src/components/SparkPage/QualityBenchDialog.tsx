@@ -211,9 +211,17 @@ function categoryNotes(cat: QualityCategory, s: QualityCategorySummary, t: TFunc
   }
   if (cat === "fidelity") {
     const f = s.fidelity;
-    if (f?.nll != null) notes.push(t("quality.categoryNotes.fidelity", {
-      nll: f.nll.toFixed(4), ppl: String(f.ppl?.toFixed(3)), tokens: f.tokens.toLocaleString(), k: f.k,
-    }));
+    if (f?.nll != null) {
+      notes.push(
+        f.k > 0
+          ? t("quality.categoryNotes.fidelity", {
+              nll: f.nll.toFixed(4), ppl: String(f.ppl?.toFixed(3)), tokens: f.tokens.toLocaleString(), k: f.k,
+            })
+          : t("quality.categoryNotes.fidelityActualOnly", {
+              nll: f.nll.toFixed(4), ppl: String(f.ppl?.toFixed(3)), tokens: f.tokens.toLocaleString(),
+            })
+      );
+    }
     if (s.errors > 0) notes.push(t("quality.categoryNotes.errors", { count: s.errors }));
     return notes.join(" · ");
   }
@@ -266,8 +274,15 @@ function buildShareText(
   const engineLine = engineRecordLine(job.engine?.record);
   const cap = job.engine?.capabilities;
   if (engineLine || cap) {
+    const capText = cap
+      ? cap.promptLogprobs
+        ? cap.cap === 0
+          ? "yes (actual tokens only, K = 0)"
+          : `yes (K ≤ ${cap.cap ?? "?"})`
+        : "no"
+      : "";
     lines.push(
-      `Engine ${engineLine || "unknown"}${cap ? ` · prompt logprobs ${cap.promptLogprobs ? `yes (K ≤ ${cap.cap ?? "?"})` : "no"}` : ""}`
+      `Engine ${engineLine || "unknown"}${cap ? ` · prompt logprobs ${capText}` : ""}`
     );
   }
   lines.push("");
@@ -335,7 +350,9 @@ function EngineLine({ job }: { job: QualityBenchJob }) {
   const line = engineRecordLine(rec);
   const fidelity = cap
     ? cap.promptLogprobs
-      ? t("quality.fidelityYes", { cap: cap.cap ?? "?" })
+      ? cap.cap === 0
+        ? t("quality.fidelityYesActualOnly")
+        : t("quality.fidelityYes", { cap: cap.cap ?? "?" })
       : t("quality.fidelityNo", { reason: cap.reason ?? t("quality.fidelityUnsupportedReason") })
     : null;
   const details: Array<[string, string]> = [];
@@ -363,8 +380,9 @@ function EngineLine({ job }: { job: QualityBenchJob }) {
     push(t("quality.engineFields.logprobsCap"), rec.promptLogprobsCap);
   }
   if (cap?.promptLogprobs) {
+    if (rec?.promptLogprobsCap == null && cap.cap != null) push(t("quality.engineFields.logprobsCap"), cap.cap);
     push(t("quality.engineFields.logprobsShape"), cap.shape);
-    push(t("quality.engineFields.outsideTopK"), cap.actualIncluded);
+    if (cap.cap == null || cap.cap > 0) push(t("quality.engineFields.outsideTopK"), cap.actualIncluded);
     push(t("quality.engineFields.positionsAligned"), cap.aligned);
     push(t("quality.engineFields.exactMode"), cap.exactMode);
   }
@@ -455,12 +473,19 @@ function FidelityCard({
   const f = s?.fidelity;
   const rows = (job.results.items ?? []).filter((it) => it.category === "fidelity");
   const cmpByDoc = new Map((cmp?.docs ?? []).map((d) => [d.id, d]));
+  const hasTopCmp = Boolean(
+    cmp?.comparable && (cmp.top1AgreementPct != null || cmp.tailLossPct != null || cmp.divergence != null)
+  );
   return (
     <div className="q-fid">
       <div className="q-main__head">
         <h3 className="bench-sheet__section-title">{t("quality.fidelityHead")}</h3>
         {f ? (
-          <span className="q-muted">{t("quality.fidelityTokens", { count: f.tokens.toLocaleString(), docs: f.docs, k: f.k })}</span>
+          <span className="q-muted">
+            {f.k > 0
+              ? t("quality.fidelityTokens", { count: f.tokens.toLocaleString(), docs: f.docs, k: f.k })
+              : t("quality.fidelityTokensActualOnly", { count: f.tokens.toLocaleString(), docs: f.docs })}
+          </span>
         ) : null}
       </div>
       {unsupported ? <p className="bench-sheet__hint q-fid__unsupported">{t("quality.fidelityUnsupported", { reason: unsupported })}</p> : null}
@@ -488,14 +513,17 @@ function FidelityCard({
               <div className="q-fid__stat q-fid__stat--cmp">
                 <span className="eyebrow">{t("quality.fidelityAgree")}</span>
                 <b>{pct(cmp.top1AgreementPct)}</b>
+                {cmp.top1AgreementPct == null ? <span className="q-ci">{t("quality.fidelityUnavailableTopK")}</span> : null}
               </div>
               <div className="q-fid__stat q-fid__stat--cmp">
                 <span className="eyebrow">{t("quality.fidelityTail")}</span>
                 <b>{pct(cmp.tailLossPct)}</b>
+                {cmp.tailLossPct == null ? <span className="q-ci">{t("quality.fidelityUnavailableTopK")}</span> : null}
               </div>
               <div className="q-fid__stat q-fid__stat--cmp">
                 <span className="eyebrow">{t("quality.fidelityDiv")}</span>
                 <b>{fmtNll(cmp.divergence)}</b>
+                {cmp.divergence == null ? <span className="q-ci">{t("quality.fidelityUnavailableTopK")}</span> : null}
               </div>
             </>
           )}
@@ -553,7 +581,11 @@ function FidelityCard({
           </table>
         </div>
       )}
-      {cmp?.comparable && <p className="bench-sheet__hint">{t("quality.fidelityCompareHint")}</p>}
+      {cmp?.comparable ? (
+        <p className="bench-sheet__hint">{hasTopCmp ? t("quality.fidelityCompareHint") : t("quality.fidelityCompareActualOnlyHint")}</p>
+      ) : f?.k === 0 ? (
+        <p className="bench-sheet__hint">{t("quality.fidelityActualOnlyHint")}</p>
+      ) : null}
     </div>
   );
 }
@@ -726,8 +758,8 @@ function QuantDashboard({
   if (fidelity?.comparable) {
     rows.push({ label: t("quality.fidelityNll"), a: num(fidelity.nllA, 4), b: num(fidelity.nllB, 4), delta: `${signed(fidelity.dNll, 4)}${fidelity.dNllCi ? ` (${signed(fidelity.dNllCi[0], 4)} to ${signed(fidelity.dNllCi[1], 4)})` : ""}`, tone: fidelity.dNll != null && fidelity.dNll > 0 ? "down" : fidelity.dNll != null && fidelity.dNll < 0 ? "up" : undefined });
     rows.push({ label: t("quality.fidelityPpl"), a: num(fidelity.pplA, 3), b: num(fidelity.pplB, 3), delta: fidelity.pplA != null && fidelity.pplB != null ? signed(fidelity.pplA - fidelity.pplB, 3) : "—" });
-    rows.push({ label: t("quality.fidelityAgree"), a: pct(fidelity.top1AgreementPct), b: "—", delta: "" });
-    rows.push({ label: t("quality.fidelityTail"), a: pct(fidelity.tailLossPct), b: "—", delta: "" });
+    rows.push({ label: t("quality.fidelityAgree"), a: pct(fidelity.top1AgreementPct), b: "—", delta: "", note: fidelity.top1AgreementPct == null ? t("quality.fidelityUnavailableTopK") : undefined });
+    rows.push({ label: t("quality.fidelityTail"), a: pct(fidelity.tailLossPct), b: "—", delta: "", note: fidelity.tailLossPct == null ? t("quality.fidelityUnavailableTopK") : undefined });
   }
   if (div) {
     rows.push({ label: t("quality.divIdentical"), a: `${div.identical}/${div.paired}`, b: "—", delta: pct(div.identicalPct) });
@@ -1294,7 +1326,7 @@ export function QualityRunComparison({ job, compareJob }: { job: QualityBenchJob
       {!comparable.ok && <p className="bench-sheet__error">{comparable.reason}</p>}
       {comparable.ok && <ComparisonHeader job={job} compareJob={compareJob} />}
       {comparable.ok && <QuantDashboard job={job} compareJob={compareJob} compareRows={compareRows} fidelity={fidelityCmp} />}
-      {comparable.ok && hasItems && compareRows.length === 0 && <p className="bench-sheet__hint">{t("quality.noSharedItems")}</p>}
+      {comparable.ok && hasItems && compareRows.length === 0 && !fidelityCmp?.comparable && <p className="bench-sheet__hint">{t("quality.noSharedItems")}</p>}
       {comparable.ok && compareRows.length > 0 && <DisagreementTable job={job} compareJob={compareJob} />}
       <FidelityCard job={job} compareJob={comparable.ok ? compareJob : null} sparkId={job.sparkId} onCompare={setFidelityCmp} />
       <DivergenceCard job={job} compareJob={comparable.ok ? compareJob : null} />
@@ -2173,7 +2205,7 @@ export function QualityBenchDialog({
                     {cmp && comparable.ok && <PlainVerdictCard job={job} compareJob={cmp} compareRows={compareRows} fidelity={fidelityCmp} />}
                     {cmp && comparable.ok && <ComparisonHeader job={job} compareJob={cmp} />}
                     {cmp && comparable.ok && <QuantDashboard job={job} compareJob={cmp} compareRows={compareRows} fidelity={fidelityCmp} />}
-                    {cmp && comparable.ok && compareRows.length === 0 && (
+                    {cmp && comparable.ok && compareRows.length === 0 && !fidelityCmp?.comparable && (
                       <p className="bench-sheet__hint">{t("quality.noSharedItems")}</p>
                     )}
                     {cmp && compareRows.length > 0 && <DisagreementTable job={job} compareJob={cmp} />}
