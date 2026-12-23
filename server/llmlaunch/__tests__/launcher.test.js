@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, spawnSync } from "node:child_process";
 import { validateDir, validateScriptName, normalizeLauncherInput, slugify } from "../validate.js";
-import { LineSplitter, LauncherManager, stripAnsi } from "../LauncherManager.js";
+import { LineSplitter, LauncherManager, stripAnsi, defaultExec, resolveLocalInvocation } from "../LauncherManager.js";
 import { LauncherStore } from "../LauncherStore.js";
 import { buildStartCommand, LOG_MAX_BYTES } from "../commands.js";
 
@@ -206,6 +206,214 @@ test("start works when tail has no --pid option (BSD/macOS tail)", async () => {
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("BSD/macOS tail fallback drains a delayed follower, including the final unterminated UTF-8 line", async () => {
+  const home = tmpDir("sd-home-");
+  try {
+    const bin = path.join(home, "bin");
+    const realTail = spawnSync("sh", ["-c", "command -v tail"], { encoding: "utf8" }).stdout.trim() || "/usr/bin/tail";
+    const realPerl = spawnSync("sh", ["-c", "command -v perl"], { encoding: "utf8" }).stdout.trim();
+    writeScript(
+      bin,
+      "tail",
+      `for a in "$@"; do case "$a" in --pid*) echo "tail: illegal option -- -" >&2; exit 1 ;; esac; done\nsleep 2\nexec '${realTail}' "$@"`,
+    );
+    if (realPerl) {
+      // Delay the follower invocation (not newsid) so the BSD follower starts after start.sh has exited.
+      writeScript(
+        bin,
+        "perl",
+        `case "$*" in *POSIX::setsid*) exec '${realPerl}' "$@" ;; esac\nsleep 2\nexec '${realPerl}' "$@"`,
+      );
+    }
+    const llm = path.join(home, "llm");
+    writeScript(llm, "start.sh", "printf 'ready\\nfinal π'; exit 7");
+    const { mgr } = realManager(home, { PATH: `${bin}:${process.env.PATH}` });
+    const launcher = mgr.store.add("s1", { name: "Demo", dir: llm }).launcher;
+    const { job } = mgr.startJob(spark, launcher, "start");
+    await until(() => mgr.latestJob("s1").status !== "running");
+    const read = mgr.readJob("s1", job.id, 0);
+    assert.equal(read.job.status, "failed");
+    assert.equal(read.job.exitCode, 7);
+    assert.deepEqual(read.lines.slice(1).map((line) => line.text), ["ready", "final π"]);
+    assert.match(
+      fs.readFileSync(path.join(home, ".cache/sparkdash/llm", `${launcher.id}.log`), "utf8"),
+      /ready\nfinal π$/,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("BSD/macOS follower limits live attach and second start to last 500 lines and follows rotation without duplicates", async () => {
+  const home = tmpDir("sd-home-");
+  let pid = null;
+  try {
+    const bin = path.join(home, "bin");
+    const realTail = spawnSync("sh", ["-c", "command -v tail"], { encoding: "utf8" }).stdout.trim() || "/usr/bin/tail";
+    writeScript(
+      bin,
+      "tail",
+      `for a in "$@"; do case "$a" in --pid*) echo "tail: illegal option -- -" >&2; exit 1 ;; esac; done\nexec '${realTail}' "$@"`,
+    );
+    const llm = path.join(home, "llm");
+    const step1 = path.join(home, "step1");
+    const step2 = path.join(home, "step2");
+    writeScript(
+      llm,
+      "start.sh",
+      [
+        'i=1; while [ "$i" -le 550 ]; do printf "line-%s\\n" "$i"; i=$((i+1)); done',
+        `while [ ! -f '${step1}' ]; do sleep 0.05; done`,
+        'printf "live-551 π\\n"',
+        `while [ ! -f '${step2}' ]; do sleep 0.05; done`,
+        'L="$HOME/.cache/sparkdash/llm/$(basename "$HOME/.cache/sparkdash/llm"/*.pid .pid).log"',
+        'printf "before-rotate\\n"',
+        'printf "after-rotate-padding-line-1234567890\\n" > "$L.new" && mv "$L.new" "$L"',
+        "sleep 0.3",
+        'printf "trunc π" > "$L"',
+        "exit 0",
+      ].join("\n"),
+    );
+    const { mgr } = realManager(home, { PATH: `${bin}:${process.env.PATH}` });
+    const launcher = mgr.store.add("s1", { name: "Demo", dir: llm }).launcher;
+
+    // Initial start (+1 mode)
+    const first = mgr.startJob(spark, launcher, "start");
+    await until(() => mgr.readJob("s1", first.job.id, 0).lines.some((l) => l.text === "line-550"));
+    pid = readPid(home, launcher);
+    mgr.cancel("s1");
+    await until(() => mgr.latestJob("s1").status !== "running");
+
+    // Live attach (500 mode): must stream last 500 lines (line-51..line-550), not line-1..line-50.
+    const attach = mgr.startJob(spark, launcher, "attach");
+    await until(() => mgr.readJob("s1", attach.job.id, 0).lines.some((l) => l.text === "line-550"));
+    let texts = mgr.readJob("s1", attach.job.id, 0).lines.map((l) => l.text);
+    assert.ok(!texts.includes("line-1"), "attach must not stream line-1 when log exceeds 500 lines");
+    assert.ok(!texts.includes("line-50"), "attach must not stream line-50 when log has 551 lines");
+    assert.equal(texts[0], "line-51");
+    assert.equal(texts.filter((t) => t === "line-550").length, 1);
+
+    // Live write streams once while attached.
+    fs.writeFileSync(step1, "go");
+    await until(() => mgr.readJob("s1", attach.job.id, 0).lines.some((l) => l.text === "live-551 π"));
+    texts = mgr.readJob("s1", attach.job.id, 0).lines.map((l) => l.text);
+    assert.equal(texts.filter((t) => t === "line-550").length, 1);
+    assert.equal(texts.filter((t) => t === "live-551 π").length, 1);
+    mgr.cancel("s1");
+    await until(() => mgr.latestJob("s1").status !== "running");
+
+    // Second start while job is still live (500 mode), then rotation + truncation + unterminated UTF-8 exit.
+    const second = mgr.startJob(spark, launcher, "start");
+    await until(() => mgr.readJob("s1", second.job.id, 0).lines.some((l) => l.text === "live-551 π"));
+    texts = mgr.readJob("s1", second.job.id, 0).lines.map((l) => l.text);
+    assert.ok(texts[0].includes("not starting a second copy"));
+    assert.ok(!texts.includes("line-1"), "second start must not stream line-1");
+    assert.ok(!texts.includes("line-51"), "second start must skip to last 500 lines (starting at line-52)");
+    assert.equal(texts[1], "line-52");
+
+    fs.writeFileSync(step2, "go");
+    await until(() => mgr.latestJob("s1").status !== "running");
+    const done = mgr.readJob("s1", second.job.id, 0);
+    assert.equal(done.job.status, "completed");
+    assert.equal(done.job.exitCode, 0);
+    texts = done.lines.map((l) => l.text);
+    assert.equal(texts.filter((t) => t === "live-551 π").length, 1);
+    assert.ok(texts.includes("after-rotate-padding-line-1234567890"), texts.slice(-10).join("|"));
+    assert.equal(texts.at(-1), "trunc π");
+    assert.ok(!texts.some((t) => t.includes("__SDEXIT__")));
+    pid = null;
+  } finally {
+    if (pid) {
+      try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("defaultExec resolves the current non-root local user even outside /etc/passwd and still refuses wrong/missing users", async () => {
+  if (typeof process.getuid !== "function" || process.getuid() > 0) {
+    const me = os.userInfo().username;
+    const out = await defaultExec({ id: "local-1", isLocal: true, ssh: { user: me } }, "echo ok-local", 5000);
+    assert.equal(out, "ok-local");
+  }
+  await assert.rejects(
+    () => defaultExec({ id: "local-1", isLocal: true, ssh: { user: "nonexistent-sparkdash-user-xyz" } }, "echo nope", 5000),
+    /Refusing to run|Cannot switch/,
+  );
+  await assert.rejects(
+    () => defaultExec({ id: "local-1", isLocal: true, ssh: {} }, "echo nope", 5000),
+    /Refusing to run/,
+  );
+  await assert.rejects(
+    () => defaultExec({ id: "local-1", isLocal: true, ssh: { user: "root" } }, "echo nope", 5000),
+    /Refusing to run/,
+  );
+});
+
+test("resolveLocalInvocation limits OpenDirectory fallback to native Darwin without namespace and exact non-root current user", () => {
+  const alice = () => ({ username: "alice", uid: 501, gid: 20, homedir: "/Users/alice" });
+  const base = { mntNs: null, passwdText: "", currentUid: 501, userInfo: alice };
+
+  // Native Darwin, no namespace, exact current non-root user -> allowed.
+  const ok = resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "alice" } }, "echo hi", {
+    ...base,
+    platform: "darwin",
+  });
+  assert.deepEqual(ok, { file: "sh", args: ["-c", "echo hi"], repair: null });
+
+  // Non-Darwin OS without /etc/passwd entry -> refused (no widened trust on Linux/other OS).
+  assert.throws(
+    () => resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "alice" } }, "echo hi", {
+      ...base,
+      platform: "linux",
+    }),
+    /Refusing to run/,
+  );
+  // Non-Darwin OS WITH /etc/passwd entry -> still works as before.
+  const linuxOk = resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "alice" } }, "echo hi", {
+    ...base,
+    platform: "linux",
+    passwdText: "alice:x:501:20::/home/alice:/bin/bash\n",
+  });
+  assert.deepEqual(linuxOk, { file: "sh", args: ["-c", "echo hi"], repair: null });
+
+  // Darwin WITH container mount namespace -> refused.
+  assert.throws(
+    () => resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "alice" } }, "echo hi", {
+      ...base,
+      platform: "darwin",
+      mntNs: "/host/proc/1/ns/mnt",
+    }),
+    /Refusing to run/,
+  );
+
+  // Darwin mismatched user, mismatched uid, or root -> refused.
+  assert.throws(
+    () => resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "bob" } }, "echo hi", {
+      ...base,
+      platform: "darwin",
+    }),
+    /Refusing to run/,
+  );
+  assert.throws(
+    () => resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "alice" } }, "echo hi", {
+      ...base,
+      platform: "darwin",
+      currentUid: 502,
+    }),
+    /Refusing to run/,
+  );
+  assert.throws(
+    () => resolveLocalInvocation({ id: "l1", isLocal: true, ssh: { user: "root" } }, "echo hi", {
+      ...base,
+      platform: "darwin",
+      currentUid: 0,
+      userInfo: () => ({ username: "root", uid: 0, gid: 0, homedir: "/var/root" }),
+    }),
+    /Refusing to run/,
+  );
 });
 
 test("a failing start script is reported with its exit code", async () => {

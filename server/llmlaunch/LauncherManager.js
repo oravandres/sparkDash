@@ -1,11 +1,12 @@
 import { scrubbedChildEnv } from "./childEnv.js";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { spawn, execFile } from "child_process";
 import { HOST_PATHS } from "../config.js";
 import { sshCommandSpec, sshExec } from "../collectors/ssh.js";
-import { chooseLocalInvocation } from "../collectors/HermesProbe.js";
+import { chooseLocalInvocation, parseHostPasswd } from "../collectors/HermesProbe.js";
 import {
   exitPrefix,
   buildAttachCommand,
@@ -75,24 +76,60 @@ export class LineSplitter {
   }
 }
 
-function resolveLocalInvocation(spark, cmd) {
-  const mntNs = fs.existsSync(path.join(HOST_PATHS.PROC, "1", "ns", "mnt"))
-    ? path.join(HOST_PATHS.PROC, "1", "ns", "mnt")
-    : null;
-  let passwdText = "";
+function readHostPasswd(mntNs) {
   try {
-    passwdText = fs.readFileSync(
+    return fs.readFileSync(
       mntNs ? path.join(HOST_PATHS.ROOT, "etc", "passwd") : "/etc/passwd",
       "utf8"
     );
   } catch {
-    passwdText = "";
+    return "";
+  }
+}
+
+export function resolveLocalInvocation(spark, cmd, env = {}) {
+  const mntNs =
+    "mntNs" in env
+      ? env.mntNs
+      : fs.existsSync(path.join(HOST_PATHS.PROC, "1", "ns", "mnt"))
+        ? path.join(HOST_PATHS.PROC, "1", "ns", "mnt")
+        : null;
+  let passwdText = "passwdText" in env ? env.passwdText : readHostPasswd(mntNs);
+  const platform = env.platform ?? process.platform;
+  const currentUid = env.currentUid ?? (typeof process.getuid === "function" ? process.getuid() : -1);
+  const user = spark.ssh?.user;
+  // Native macOS (OpenDirectory) omits normal local accounts from /etc/passwd.
+  // Allow only the exact current non-root OS user when no container namespace is active.
+  if (
+    platform === "darwin" &&
+    !mntNs &&
+    typeof user === "string" &&
+    user.length > 0 &&
+    Number.isInteger(currentUid) &&
+    currentUid > 0 &&
+    !parseHostPasswd(passwdText, user)
+  ) {
+    try {
+      const info = (env.userInfo ?? os.userInfo)();
+      if (
+        info.username === user &&
+        info.uid === currentUid &&
+        Number.isInteger(info.gid) &&
+        info.gid >= 0 &&
+        !/[:\r\n]/.test(info.username)
+      ) {
+        const home = typeof info.homedir === "string" && !/[:\r\n]/.test(info.homedir) ? info.homedir : "";
+        passwdText = `${passwdText}\n${info.username}:x:${info.uid}:${info.gid}::${home}:\n`;
+      }
+    } catch {
+      /* fail closed in chooseLocalInvocation */
+    }
   }
   return chooseLocalInvocation({
     mntNs,
     passwdText,
-    currentUid: typeof process.getuid === "function" ? process.getuid() : -1,
-    user: spark.ssh?.user,
+    currentUid,
+    user,
     cmd,
     // Launcher scripts must never run as the dashboard's (root) user: refuse instead.
     requireDrop: true,
@@ -135,8 +172,8 @@ export function defaultExec(spark, cmd, timeoutMs) {
     }
     return sshExec(spark, cmd, { timeoutMs });
   }
-  const inv = resolveLocalInvocation(spark, cmd);
   return new Promise((resolve, reject) => {
+    const inv = resolveLocalInvocation(spark, cmd);
     execFile(inv.file, inv.args, { env: scrubbedChildEnv(), timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) =>
       err ? reject(err) : resolve(String(stdout).trim())
     );

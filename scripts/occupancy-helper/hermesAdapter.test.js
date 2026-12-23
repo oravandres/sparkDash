@@ -104,7 +104,13 @@ test("a real Hermes database child yields to timers and is killed on cancellatio
     if (pid) { try { process.kill(pid, 'SIGKILL'); } catch {} }
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  fs.writeFileSync(path.join(dir, 'python3'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`, { mode: 0o700 });
+  const childScript = path.join(dir, 'child.mjs');
+  const shQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  fs.writeFileSync(
+    childScript,
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n`,
+  );
+  fs.writeFileSync(path.join(dir, 'python3'), `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(childScript)}\n`, { mode: 0o700 });
   process.env.PATH = dir;
   const controller = new AbortController();
   const pending = readHermesDb(path.join(dir, 'fixture.db'), { signal: controller.signal });

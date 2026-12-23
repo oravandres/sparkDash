@@ -300,8 +300,8 @@ function runCommand(shell, { status, mode, dirMode, atticd }) {
     );
     if (dirMode !== undefined) fs.chmodSync(dir, dirMode);
     const cmd = ATTIC_PROBE_COMMAND.replaceAll(path.dirname(ATTIC_STATUS_FILE), dir);
-    const env = { PATH: `${bin}:${process.env.PATH}`, FAKE_ATTICD: atticd ?? "" };
-    const r = spawnSync(shell, ["-c", cmd], { env, encoding: "utf8" });
+    const env = { HOME: root, PATH: `${bin}:${process.env.PATH}`, FAKE_ATTICD: atticd ?? "" };
+    const r = spawnSync(shell, ["-c", cmd], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     if (dirMode !== undefined) fs.chmodSync(dir, 0o755);
     return r;
   } finally {

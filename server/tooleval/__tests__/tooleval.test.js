@@ -3,12 +3,24 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { buildToolEvalArgs, splitExtraArgs, validateBaseUrl } from "../argv.js";
 import { ARG_SPEC, publicSpec, specByName } from "../spec.js";
 import { ToolEvalManager, reduceProgress, emptyProgress, summarizeResult } from "../ToolEvalManager.js";
 import { ToolEvalStore, isValidRunId, newRunId } from "../ToolEvalStore.js";
-import { buildRunProgram, buildStatusProgram, buildInstallProgram, encodeToolEvalProgram, installCommandLine, secretsPayload } from "../commands.js";
+import {
+  buildAttachProgram,
+  buildCheckProgram,
+  buildInstallProgram,
+  buildOnceProgram,
+  buildReadResultProgram,
+  buildRunProgram,
+  buildStatusProgram,
+  buildStopProgram,
+  encodeToolEvalProgram,
+  installCommandLine,
+  secretsPayload,
+} from "../commands.js";
 import { toolEvalSpawn } from "../spawn.js";
 import { defaultSpawn } from "../../llmlaunch/LauncherManager.js";
 import { installFakeTool } from "./fakeTool.js";
@@ -473,6 +485,165 @@ test("stale pid: an existing exit file means the run is not alive, and the wrapp
   assert.equal(check.state, "finished");
   const stop = await mgr.stopRun(spark, id);
   assert.match(stop.output, /not running/);
+
+  // even without an exit file (e.g. wrapper SIGKILLed and pid recycled), an unrelated process is not treated as alive
+  fs.unlinkSync(path.join(dir, "exit"));
+  const recycled = await mgr.checkRun(spark, id);
+  assert.equal(recycled.state, "finished");
+  assert.equal(recycled.exitCode, -1);
+  const stopRecycled = await mgr.stopRun(spark, id);
+  assert.match(stopRecycled.output, /not running/);
+});
+
+function writeBin(dir, name, body) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+}
+
+test("stale pid and unverified group fail closed on failed ps, empty ps, or missing leader without signalling live processes", async () => {
+  const home = tmp("te-stale-");
+  const dummy = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  let orphanGroupLeader = null;
+  try {
+    // Detached shell exits immediately while its child stays alive in process group `-orphanGroupLeader`.
+    const childPidFile = path.join(home, "orphan-child.pid");
+    const grp = spawn("bash", ["-c", `sleep 30 & echo $! > '${childPidFile}'`], { detached: true, stdio: "ignore" });
+    orphanGroupLeader = grp.pid;
+    await new Promise((resolve) => grp.on("close", resolve));
+    const orphanChildPid = Number(fs.readFileSync(childPidFile, "utf8").trim());
+    assert.ok(orphanChildPid > 0);
+    // Confirm the leader is gone while the group still has a live unrelated child.
+    await until(() => {
+      try { process.kill(orphanGroupLeader, 0); return false; } catch { return true; }
+    }, 3000);
+    assert.doesNotThrow(() => process.kill(-orphanGroupLeader, 0));
+
+    const runWithPs = (psBody) => {
+      const bin = path.join(home, `bin-${Math.random().toString(16).slice(2, 8)}`);
+      writeBin(bin, "ps", psBody);
+      const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` };
+      const store = new ToolEvalStore({ file: path.join(home, "runs.json"), resultsDir: path.join(home, "results") });
+      return new ToolEvalManager({
+        store,
+        spawnProcess: (_s, cmd, opts = {}) =>
+          spawn("bash", ["-c", cmd], { env, stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"], detached: true }),
+      });
+    };
+
+    const runId = "te-20261223-100000-abcd";
+    const runDir = path.join(home, ".cache/sparkdash/tooleval", runId);
+    fs.mkdirSync(runDir, { recursive: true });
+
+    // 1. Live unrelated PID with no exit file: failing ps, empty ps, and unrelated ps must all fail closed.
+    fs.writeFileSync(path.join(runDir, "pid"), String(dummy.pid));
+    for (const [label, psBody] of [
+      ["failed ps", "exit 1"],
+      ["empty ps", "exit 0"],
+      ["unrelated ps", "echo '/usr/bin/sleep 30'"],
+    ]) {
+      const mgr = runWithPs(psBody);
+      const chk = await mgr.checkRun(spark, runId);
+      assert.equal(chk.state, "finished", `${label}: checkRun must not report running`);
+      const stop = await mgr.stopRun(spark, runId);
+      assert.match(stop.output, /not running/, `${label}: stopRun must refuse to signal`);
+      assert.doesNotThrow(() => process.kill(dummy.pid, 0), `${label}: live dummy process must not be signalled`);
+    }
+
+    // 2. Dead leader with live unrelated process group (no exit file): must fail closed even on Linux or macOS.
+    fs.writeFileSync(path.join(runDir, "pid"), String(orphanGroupLeader));
+    for (const [label, psBody] of [
+      ["unverified group (unrelated ps)", `echo "${orphanGroupLeader} /usr/bin/sleep 30"`],
+      ["unverified group (failed ps)", "exit 1"],
+    ]) {
+      const mgr = runWithPs(psBody);
+      const chk = await mgr.checkRun(spark, runId);
+      assert.equal(chk.state, "finished", `${label}: checkRun must not report running`);
+      const stop = await mgr.stopRun(spark, runId);
+      assert.match(stop.output, /not running/, `${label}: stopRun must not signal unverified group`);
+      assert.doesNotThrow(() => process.kill(orphanChildPid, 0), `${label}: unrelated group child must survive`);
+    }
+
+    // 3. Positive control: dead leader whose surviving group IS verified for this run is recognized and stopped.
+    const verifiedMgr = runWithPs(`echo "${orphanGroupLeader} tool-eval-bench --json-file ${runDir}/result.json"`);
+    assert.equal((await verifiedMgr.checkRun(spark, runId)).state, "running");
+    const stopVerified = await verifiedMgr.stopRun(spark, runId);
+    assert.match(stopVerified.output, /stopped|killed/);
+    await until(() => {
+      try { process.kill(orphanChildPid, 0); return false; } catch { return true; }
+    }, 5000);
+    orphanGroupLeader = null;
+  } finally {
+    try { process.kill(-dummy.pid, "SIGKILL"); } catch { /* already gone */ }
+    if (orphanGroupLeader) {
+      try { process.kill(-orphanGroupLeader, "SIGKILL"); } catch { /* already gone */ }
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("run_timeout refuses unbounded execution when timeout, gtimeout, and perl are absent, and enforces timeout via perl", async () => {
+  const home = tmp("te-timeout-");
+  try {
+    const marker = path.join(home, "ran-unbounded");
+    const toolDir = path.join(home, ".local/bin");
+    writeBin(toolDir, "tool-eval-bench", `touch '${marker}'; echo should-not-run`);
+
+    // Build an isolated PATH with basic shell tools only (no timeout, gtimeout, or perl).
+    const minBin = path.join(home, "minbin");
+    fs.mkdirSync(minBin, { recursive: true });
+    for (const cmd of ["bash", "base64", "mkdir", "rm", "cat", "head", "tr", "sleep", "touch"]) {
+      const loc = spawnSync("sh", ["-c", `command -v ${cmd}`], { encoding: "utf8" }).stdout.trim();
+      if (loc) fs.symlinkSync(loc, path.join(minBin, cmd));
+    }
+
+    const store = new ToolEvalStore({ file: path.join(home, "runs.json"), resultsDir: path.join(home, "results") });
+    const noTimeoutMgr = new ToolEvalManager({
+      store,
+      spawnProcess: (_s, cmd, opts = {}) =>
+        spawn(path.join(minBin, "bash"), ["-c", cmd], {
+          env: { HOME: home, PATH: minBin },
+          stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"],
+          detached: true,
+        }),
+    });
+    const argvB64 = Buffer.from("--probe\0", "utf8").toString("base64");
+    const res = await noTimeoutMgr.once(spark, { argvB64, secrets: null });
+    assert.equal(res.code, 127);
+    assert.equal(fs.existsSync(marker), false, "command must not run unbounded when no timeout helper exists");
+
+    // With perl available (still no timeout/gtimeout), run_timeout enforces the limit and returns 124.
+    const realPerl = spawnSync("sh", ["-c", "command -v perl"], { encoding: "utf8" }).stdout.trim();
+    assert.ok(realPerl, "perl required for fallback test");
+    fs.symlinkSync(realPerl, path.join(minBin, "perl"));
+    const body = decodeLinuxWrap(buildOnceProgram({ argvB64, nonce: "abc123" }));
+    const timeoutDef = body.slice(body.indexOf("run_timeout()"), body.indexOf("BIN="));
+    const timed = spawnSync(
+      path.join(minBin, "bash"),
+      ["-c", `${timeoutDef}\nrun_timeout 1 sleep 10`],
+      { env: { HOME: home, PATH: minBin }, encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(timed.status, 124);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("all generated Tool Eval programs pass bash -n syntax validation", () => {
+  const argvB64 = Buffer.from("--short\0", "utf8").toString("base64");
+  const programs = [
+    buildRunProgram({ runId: "te-20261223-100000-abcd", argvB64, displayLine: "tool-eval-bench --short", nonce: "n1" }),
+    buildAttachProgram({ runId: "te-20261223-100000-abcd", nonce: "n1" }),
+    buildStopProgram({ runId: "te-20261223-100000-abcd" }),
+    buildOnceProgram({ argvB64, wantStdin: true, nonce: "n1" }),
+    buildStatusProgram(),
+    buildReadResultProgram({ runId: "te-20261223-100000-abcd" }),
+    buildCheckProgram({ runId: "te-20261223-100000-abcd" }),
+  ];
+  for (const cmd of programs) {
+    const body = decodeLinuxWrap(cmd);
+    const res = spawnSync("bash", ["-n"], { input: body, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+  }
 });
 
 

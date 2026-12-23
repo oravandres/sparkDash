@@ -48,6 +48,89 @@ function markerFn(nonce) {
   return `mark() { printf '\\n%s%s:%s\\n' '${EXIT_MARKER}' '${nonce}' "$1"; }`;
 }
 
+const PERL_FOLLOW = String.raw`
+use strict;
+my ($from, $file) = @ARGV;
+binmode(STDOUT); $| = 1;
+my ($fh, $dev, $ino, $pos, $opened) = (undef, -1, -1, 0, 0);
+my $seek_tail = sub {
+  my ($f, $size, $want) = @_;
+  return $size if $want <= 0;
+  my ($off, $nl) = ($size, 0);
+  while ($off > 0) {
+    my $len = $off < 65536 ? $off : 65536;
+    sysseek($f, $off - $len, 0);
+    my $got = sysread($f, my $buf, $len);
+    if (!defined($got)) { next if $!{EINTR}; last; }
+    last if $got == 0;
+    $off -= $len;
+    my $i = $got;
+    $i-- if $off + $got == $size && $i > 0 && substr($buf, $i - 1, 1) eq "\n";
+    while ($i > 0) {
+      $i = rindex($buf, "\n", $i - 1);
+      last if $i < 0;
+      return $off + $i + 1 if ++$nl >= $want;
+    }
+  }
+  return 0;
+};
+my $open_log = sub {
+  my ($initial) = @_;
+  open(my $f, "<:raw", $file) or return 0;
+  my @st = stat($f) or do { close($f); return 0; };
+  ($fh, $dev, $ino) = ($f, $st[0], $st[1]);
+  $pos = ($initial && $from ne "+1") ? $seek_tail->($fh, $st[7], $from =~ /^(\d+)$/ ? int($1) : 500) : 0;
+  sysseek($fh, $pos, 0);
+  $opened = 1;
+  return 1;
+};
+my $read_eof = sub {
+  while (1) {
+    my $n = sysread($fh, my $buf, 65536);
+    if (!defined($n)) { next if $!{EINTR}; last; }
+    last if $n == 0;
+    $pos += $n;
+    for (my $w = 0; $w < $n; ) {
+      my $m = syswrite(STDOUT, $buf, $n - $w, $w);
+      if (!defined($m)) { next if $!{EINTR}; exit 1; }
+      exit 1 if $m == 0;
+      $w += $m;
+    }
+  }
+};
+my $drain = sub {
+  if (!$fh) { $open_log->(!$opened) or return; }
+  $read_eof->();
+  my @pst = stat($file);
+  if (@pst && ($pst[0] != $dev || $pst[1] != $ino)) {
+    $read_eof->();
+    close($fh); $fh = undef;
+    $open_log->(0) && $read_eof->();
+    return;
+  }
+  my @fst = stat($fh);
+  if (@fst && $fst[7] < $pos) {
+    $pos = 0;
+    sysseek($fh, 0, 0);
+    $read_eof->();
+  }
+};
+my ($rin, $done, $eof) = ("", 0, 0);
+vec($rin, fileno(STDIN), 1) = 1;
+while (!$eof) {
+  $drain->();
+  my $rout = $rin;
+  if (select($rout, undef, undef, 0.1) > 0) {
+    my $n = sysread(STDIN, my $buf, 64);
+    if (!defined($n)) { next if $!{EINTR}; $eof = 1; }
+    elsif ($n == 0) { $eof = 1; }
+    elsif (index($buf, "D") >= 0) { $done = 1; }
+  }
+}
+exit 2 unless $done;
+$drain->();
+`;
+
 const HELPERS = `
 # Start time of a pid (guards against pid reuse) and its parent pid. /proc where it exists
 # (Linux); ps elsewhere (macOS has no /proc, and its ps prints a date for the start time).
@@ -88,41 +171,47 @@ alive() {
   fi
   kill -0 -- "-$PID" 2>/dev/null
 }
-# $1: tail -n argument. A lifetime monitor follows the whole script group, not
-# just its leader. GNU tail drains the log after that monitor exits, before we
-# emit the exit marker; no fixed delay can guarantee its last read has happened.
+watch_life() {
+  while alive; do
+    [ "$(ppidof $$)" = "$P0" ] || return 1
+    [ -n "$1" ] && { printf . || return 1; }
+    sleep 1
+  done
+}
+# $1: "+1" (from start) or "500" (last 500 lines). A lifetime monitor follows the whole
+# script group, not just its leader. GNU tail drains after that monitor exits; on BSD/macOS
+# (no tail --pid), perl gates its final drain on the monitor's pipe EOF instead of a fixed sleep.
 follow() {
   P0=$(ppidof $$)
-  (
-    while alive; do
-      [ "$(ppidof $$)" = "$P0" ] || exit 1
-      sleep 1
-    done
-  ) &
-  W=$!
-  # BSD/macOS tail has no --pid: follow with a plain tail and stop it shortly after the monitor ends.
-  if ! tail --pid=$$ -n 0 /dev/null >/dev/null 2>&1; then
+  if tail --pid=$$ -n 0 /dev/null >/dev/null 2>&1; then
+    ( watch_life ) &
+    W=$!
+    tail --pid="$W" -n "$1" -F "$L" 2>/dev/null &
+    T=$!
+    trap 'kill "$T" "$W" 2>/dev/null' EXIT
+    if ! wait "$T"; then
+      kill "$W" 2>/dev/null
+      wait "$W" 2>/dev/null
+      exit 1
+    fi
+    wait "$W" || exit 0
+    trap - EXIT
+  elif command -v perl >/dev/null 2>&1; then
+    ( watch_life 1 && printf D ) | perl -e '${PERL_FOLLOW}' "$1" "$L"
+    RC=$?
+    [ "$RC" -eq 2 ] && exit 0
+    [ "$RC" -eq 0 ] || exit 1
+  else
+    ( watch_life ) &
+    W=$!
     tail -n "$1" -F "$L" 2>/dev/null &
     T=$!
     trap 'kill "$T" "$W" 2>/dev/null' EXIT
-    if ! wait "$W"; then kill "$T" 2>/dev/null; exit 0; fi
-    sleep 0.6
+    if ! wait "$W"; then kill "$T" 2>/dev/null; wait "$T" 2>/dev/null; exit 0; fi
     kill "$T" 2>/dev/null
     wait "$T" 2>/dev/null
     trap - EXIT
-    alive || rm -f "$P"
-    return 0
   fi
-  tail --pid="$W" -n "$1" -F "$L" 2>/dev/null &
-  T=$!
-  trap 'kill "$T" "$W" 2>/dev/null' EXIT
-  if ! wait "$T"; then
-    kill "$W" 2>/dev/null
-    wait "$W" 2>/dev/null
-    exit 1
-  fi
-  wait "$W" || exit 0
-  trap - EXIT
   alive || rm -f "$P"
 }
 # World-writable? (also true when the mode cannot be read)
