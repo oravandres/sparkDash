@@ -66,8 +66,17 @@ const alive = (pid) => {
     return false;
   }
 };
-/** Field 22 of /proc/<pid>/stat: start time in clock ticks. */
-const startTime = (pid) => fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[19];
+const readProc = (pid, file) => { try { return fs.readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return null; } };
+/** Fields of /proc/<pid>/stat after "(comm) " (state=0, sid=3, start=19), or null if gone. */
+const statFields = (pid) => readProc(pid, "stat")?.replace(/^.*\) /s, "").split(" ") ?? null;
+const startTime = (pid) => statFields(pid)?.[19];
+const inOtherSession = (pid, sid) => { const f = statFields(pid); return Boolean(f && f[0] !== "Z" && f[0] !== "X" && f[3] && f[3] !== sid); };
+const SIGTERM_BIT = 1n << BigInt(os.constants.signals.SIGTERM - 1);
+const ignoresTerm = (pid) => {
+  const s = readProc(pid, "status");
+  const m = s && !/^State:[ \t]+[ZX]\b/m.test(s) && /^SigIgn:[ \t]+([0-9a-f]+)$/mi.exec(s);
+  return Boolean(m && (BigInt(`0x${m[1]}`) & SIGTERM_BIT) !== 0n);
+};
 
 async function waitFor(fn, what, ms = 8000) {
   const end = Date.now() + ms;
@@ -122,8 +131,11 @@ async function startScan(sb, { helpers = 6 } = {}) {
   const exited = new Promise((r) => child.on("exit", (code, signal) => r({ code, signal, out })));
   const stateFile = path.join(sb.jobDir(id), "state");
   await waitFor(() => fs.existsSync(stateFile), "the job record");
-  await waitFor(() => tagged(id).length >= helpers, "the scan's helpers");
   const record = Object.fromEntries(fs.readFileSync(stateFile, "utf8").trim().split("\n").map((l) => l.split("=")));
+  await waitFor(() => {
+    const pids = tagged(id);
+    return pids.length >= helpers && (helpers <= 1 || (pids.some((p) => inOtherSession(p, record.PID)) && pids.some(ignoresTerm)));
+  }, "the scan's helpers");
   return { id, child, exited, stateFile, record };
 }
 
@@ -140,7 +152,7 @@ test("Stop scan ends every process of the scan, even ones that left its group or
     assert.equal(s.record.NS, "same");
     assert.equal(s.record.START, startTime(Number(s.record.PID)));
     const before = tagged(s.id);
-    assert.ok(before.some((p) => fs.readFileSync(`/proc/${p}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[3] !== s.record.PID), "a helper runs in another session");
+    assert.ok(before.some((p) => inOtherSession(p, s.record.PID)), "a helper runs in another session");
 
     let st = job(sb, "status", s.id);
     assert.deepEqual([st.state, st.lock], ["running", "held"]);

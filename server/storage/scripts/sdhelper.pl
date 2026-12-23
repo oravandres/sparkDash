@@ -21,7 +21,7 @@ sub at_fd { my ($f) = @_; return $f eq '.' ? -100 : int($f); }
 # renameat2(..., RENAME_NOREPLACE): '' when done, else the errno name. Never copies anything.
 sub rename_nr {
   my ($nr, $ofd, $old, $nfd, $new) = @_;
-  return 'ENOSYS' unless $nr;
+  return 'ENOSYS' unless $^O eq 'linux' && $nr;
   my ($o, $n) = ("$old", "$new");    # fresh string scalars: syscall passes them as pointers
   my $r = syscall(0 + $nr, at_fd($ofd), $o, at_fd($nfd), $n, 1);
   return $r == 0 ? '' : errname($!);
@@ -209,7 +209,7 @@ sub ids {
 # 1: an access list lets someone other than root or the account write here; 0: none; -1: cannot tell.
 sub acl_write_others {
   my ($p, $acct, $nr) = @_;
-  return -1 unless $nr;
+  return -1 unless $^O eq 'linux' && $nr;
   my ($path, $name, $buf) = ("$p", 'system.posix_acl_access', "\0" x 8192);    # syscall needs writable scalars
   my $n = syscall(0 + $nr, $path, $name, $buf, 8192);
   if ($n < 0) {

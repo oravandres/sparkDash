@@ -20,6 +20,7 @@ import {
   programResult,
   totalsFromAtoms,
 } from "../commands.js";
+import { skipGnuParallelScan, skipGnuScan, skipLinuxDelete } from "./prerequisites.js";
 
 const isRoot = process.getuid?.() === 0;
 
@@ -41,7 +42,7 @@ const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "storage-home-"));
 process.on("exit", () => fs.rmSync(testHome, { recursive: true, force: true }));
 const sh = (program, env = {}) => execFileSync("sh", ["-c", program], { encoding: "utf8", maxBuffer: 16 << 20, env: { ...process.env, HOME: testHome, ...env } });
 
-test("scan lists sizes biggest first with types, including names with spaces and symlinks", () => {
+test("scan lists sizes biggest first with types, including names with spaces and symlinks", { skip: skipGnuScan }, () => {
   const t = tempTree();
   try {
     const out = sh(buildProgram("scan", { args: [t.root, 3, 60, 100] }));
@@ -61,7 +62,7 @@ test("scan lists sizes biggest first with types, including names with spaces and
   }
 });
 
-test("scan depth limits how far down it reports and the row cap keeps only the biggest", () => {
+test("scan depth limits how far down it reports and the row cap keeps only the biggest", { skip: skipGnuScan }, () => {
   const t = tempTree();
   try {
     const shallow = parseScanOutput(sh(buildProgram("scan", { args: [t.root, 1, 60, 100] })), t.root);
@@ -81,7 +82,7 @@ test("scan of a missing folder is a clean error, not a crash", () => {
   assert.equal(r.code, "not-found");
 });
 
-test("scan counts folders it was not allowed to read", { skip: isRoot && "root can read everything" }, () => {
+test("scan counts folders it was not allowed to read", { skip: skipGnuScan || (isRoot && "root can read everything") }, () => {
   const t = tempTree();
   const locked = path.join(t.root, "locked");
   try {
@@ -97,7 +98,7 @@ test("scan counts folders it was not allowed to read", { skip: isRoot && "root c
   }
 });
 
-test("a path with shell metacharacters is data, never script", () => {
+test("a path with shell metacharacters is data, never script", { skip: skipLinuxDelete || skipGnuScan }, () => {
   const t = tempTree();
   const evil = path.join(t.root, "x'; touch PWNED; echo '$(touch PWNED2)`touch PWNED3`");
   try {
@@ -116,7 +117,20 @@ test("a path with shell metacharacters is data, never script", () => {
   }
 });
 
-test("delete removes a folder tree and reports a missing item", () => {
+test("buildProgram passes shell metacharacters as data, never script", () => {
+  const t = tempTree();
+  const evil = path.join(t.root, "x'; touch PWNED; echo '$(touch PWNED2)`touch PWNED3`");
+  try {
+    const r = programResult(sh(buildProgram("dirs", { args: [evil] })));
+    assert.equal(r.ok, false);
+    assert.equal(r.code, "not-found");
+    for (const f of ["PWNED", "PWNED2", "PWNED3"]) assert.equal(fs.existsSync(path.join(t.root, f)), false);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("delete removes a folder tree and reports a missing item", { skip: skipLinuxDelete }, () => {
   const t = tempTree();
   try {
     const target = path.join(t.root, "a");
@@ -131,7 +145,7 @@ test("delete removes a folder tree and reports a missing item", () => {
   }
 });
 
-test("delete of a symlink removes only the link", () => {
+test("delete of a symlink removes only the link", { skip: skipLinuxDelete }, () => {
   const t = tempTree();
   try {
     assert.equal(programResult(sh(buildProgram("delete", { args: [path.join(t.root, "link")] }))).ok, true);
@@ -142,7 +156,7 @@ test("delete of a symlink removes only the link", () => {
   }
 });
 
-test("delete refuses a path that reaches its target through a symlinked folder", () => {
+test("delete refuses a path that reaches its target through a symlinked folder", { skip: skipLinuxDelete }, () => {
   const t = tempTree();
   try {
     const viaLink = path.join(t.root, "link/b/big.bin");
@@ -155,7 +169,7 @@ test("delete refuses a path that reaches its target through a symlinked folder",
   }
 });
 
-test("delete reports permission trouble with a code the page can act on, and what is left", { skip: isRoot && "root is never refused" }, () => {
+test("delete reports permission trouble with a code the page can act on, and what is left", { skip: skipLinuxDelete || (isRoot && "root is never refused") }, () => {
   const t = tempTree();
   const dir = path.join(t.root, "readonly");
   try {
@@ -202,7 +216,7 @@ exec "$@"
   return dir;
 }
 
-test("elevated programs: a missing password, a wrong one and the right one", { skip: isRoot && "root never calls sudo" }, () => {
+test("elevated programs: a missing password, a wrong one and the right one", { skip: skipLinuxDelete || (isRoot && "root never calls sudo") }, () => {
   const bin = fakeSudoDir();
   const t = tempTree();
   const log = path.join(bin, "log");
@@ -236,6 +250,23 @@ test("elevated programs: a missing password, a wrong one and the right one", { s
   } finally {
     fs.rmSync(bin, { recursive: true, force: true });
     t.cleanup();
+  }
+});
+
+test("elevated sudo gate: missing password, wrong password, right password and passwordless sudo", { skip: isRoot && "root never calls sudo" }, () => {
+  const bin = fakeSudoDir();
+  const log = path.join(bin, "log");
+  const env = { PATH: `${bin}:${process.env.PATH}`, FAKE_SUDO_PW: "s3cret", FAKE_SUDO_LOG: log };
+  try {
+    assert.equal(programResult(sh(buildProgram("dirs", { args: [bin], elevate: true }), env)).code, "no-sudo");
+    assert.equal(programResult(sh(buildProgram("dirs", { args: [bin], elevate: true, password: true }), { ...env, SPARKDASH_SUDO_PW: "nope" })).code, "bad-password");
+    const program = buildProgram("dirs", { args: [bin], elevate: true, password: true });
+    assert.ok(!program.includes("s3cret"));
+    assert.equal(programResult(sh(program, { ...env, SPARKDASH_SUDO_PW: "s3cret" })).ok, true);
+    assert.ok(fs.readFileSync(log, "utf8").includes("ran-with-sudo"));
+    assert.equal(programResult(sh(buildProgram("dirs", { args: [bin], elevate: true }), { ...env, FAKE_SUDO_NOPASSWD: "1" })).ok, true);
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
   }
 });
 
@@ -456,9 +487,7 @@ esac
   }
 });
 
-const hasPerl = (() => { try { execFileSync("perl", ["-e", "1"]); return true; } catch { return false; } })();
-
-test("the parallel scan reports the same sizes as the serial one", { skip: !hasPerl && "perl is not installed" }, () => {
+test("the parallel scan reports the same sizes as the serial one", { skip: skipGnuParallelScan }, () => {
   const t = tempTree();
   try {
     // Many small files in one folder (thinned into "smaller items" by the unit) and a deeper chain.
@@ -484,7 +513,7 @@ test("the parallel scan reports the same sizes as the serial one", { skip: !hasP
   }
 });
 
-test("the parallel scan falls back to one scan when there is nothing to split, and says which it used", { skip: !hasPerl && "perl is not installed" }, () => {
+test("the parallel scan falls back to one scan when there is nothing to split, and says which it used", { skip: skipGnuParallelScan }, () => {
   const t = tempTree();
   try {
     assert.equal(parseScanOutput(sh(buildProgram("scan", { args: [t.root, 3, 60, 100, 1] })), t.root).mode, "serial");
