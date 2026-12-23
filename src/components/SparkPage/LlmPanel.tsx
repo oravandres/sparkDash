@@ -866,9 +866,13 @@ export function LlmPanel({
               title={
                 isStrata
                   ? t("llm.strataPrefillHelp")
-                  : llm?.backend === "tensorfold" && llm.uncachedPrefillTps != null
-                    ? t("llm.tensorfoldPrefillHelp")
-                    : t("llm.prefillHelp")
+                  : llm?.backend === "ds41-fast"
+                    ? llm.prefillTps == null
+                      ? t("llm.prefillNotMeasuredHelp")
+                      : t("llm.uncachedPrefillHelp")
+                    : llm?.backend === "tensorfold" && llm.uncachedPrefillTps != null
+                      ? t("llm.tensorfoldPrefillHelp")
+                      : t("llm.prefillHelp")
               }
             >
               <span className="eyebrow">{completedPrefill ? t("llm.prefillCompleted") : t("llm.prefill")}</span>
