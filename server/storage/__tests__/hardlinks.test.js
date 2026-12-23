@@ -6,9 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { buildProgram, parseScanOutput } from "../commands.js";
 import { StorageManager } from "../StorageManager.js";
+import { skipGnuParallelScan } from "./prerequisites.js";
 
-const hasPerl = (() => { try { execFileSync("perl", ["-e", "1"]); return true; } catch { return false; } })();
-const skip = !hasPerl && "needs perl";
+const skip = skipGnuParallelScan;
 const MiB = 1024 * 1024;
 
 const tree = () => {

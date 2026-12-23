@@ -15,6 +15,7 @@ import { ElevatedDeleteAcks } from "../ackStore.js";
 import { bulkDeleteSummary, registerStorageRoutes } from "../routes.js";
 import { MAX_BULK_DELETE_PATHS, StorageManager, parseDeletePaths } from "../StorageManager.js";
 import { SudoVault } from "../sudoVault.js";
+import { skipLinuxDelete } from "./prerequisites.js";
 
 const spark = { id: "s1", name: "Spark One", kind: "spark", platform: "linux", ssh: { user: "me", host: "10.0.0.5" } };
 const ACCOUNT = "me@10.0.0.5:22";
@@ -428,14 +429,7 @@ test("routes: start answers 202 with the job, polling follows it, one limiter hi
 
 // ─── The real delete program, on real files in a sandbox ──────────────────────
 
-const REAL_PERL = (() => {
-  try {
-    return execFileSync("sh", ["-c", "command -v perl"], { encoding: "utf8" }).trim();
-  } catch {
-    return "";
-  }
-})();
-const skipReal = !REAL_PERL ? "perl is not installed" : process.getuid?.() === 0 ? "runs as an ordinary account" : false;
+const skipReal = skipLinuxDelete || (process.getuid?.() === 0 ? "runs as an ordinary account" : false);
 
 test("real program: several files and folders are deleted one by one in a sandbox, the rest reported", { skip: skipReal }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "delmany-"));

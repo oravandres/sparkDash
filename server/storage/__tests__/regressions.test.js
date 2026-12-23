@@ -7,6 +7,7 @@ import path from "node:path";
 import { buildProgram, parseDockerRemoveOutput, parseScanOutput } from "../commands.js";
 import { StorageManager } from "../StorageManager.js";
 import { SudoVault } from "../sudoVault.js";
+import { skipGnuParallelScan } from "./prerequisites.js";
 
 const isRoot = process.getuid?.() === 0;
 const sh = (program, env = {}) => execFileSync("sh", ["-c", program], { encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, ...env } });
@@ -119,9 +120,7 @@ test("the scan page can be polled faster than the read limit allows", async () =
   }
 });
 
-const hasPerl = (() => { try { execFileSync("perl", ["-e", "1"]); return true; } catch { return false; } })();
-
-test("a listing cut off by the time limit is not reported as a complete parallel scan", { skip: (!hasPerl || isRoot) && "needs perl, and a non-root user" }, () => {
+test("a listing cut off by the time limit is not reported as a complete parallel scan", { skip: skipGnuParallelScan || (isRoot && "needs a non-root user") }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "slowfind-"));
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "fakefind-"));
   try {

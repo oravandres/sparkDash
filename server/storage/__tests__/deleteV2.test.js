@@ -12,17 +12,15 @@ import os from "node:os";
 import path from "node:path";
 import { buildProgram, parseQuarantineOutput, programResult } from "../commands.js";
 import { StorageManager } from "../StorageManager.js";
+import { REAL_PERL, skipLinuxDelete } from "./prerequisites.js";
 
+const which = (c) => spawnSync("sh", ["-c", `command -v ${c}`], { encoding: "utf8" }).stdout.trim() || c;
 const isRoot = process.getuid?.() === 0;
-const REAL_PERL = (() => {
-  try {
-    return execFileSync("sh", ["-c", "command -v perl"], { encoding: "utf8" }).trim();
-  } catch {
-    return "";
-  }
-})();
+const REAL_ID = which("id"), REAL_MV = which("mv");
 const HELPER = new URL("../scripts/sdhelper.pl", import.meta.url).pathname;
-const skip = !REAL_PERL ? "perl is not installed" : isRoot ? "runs as an ordinary account" : false;
+const STAGING_SH = new URL("../scripts/staging.sh", import.meta.url).pathname;
+const skip = skipLinuxDelete || (isRoot ? "runs as an ordinary account" : false);
+const skipRecordOnly = !REAL_PERL ? "perl is not installed" : isRoot ? "runs as an ordinary account" : false;
 
 function sandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "delv2-"));
@@ -61,6 +59,16 @@ const list = (sb, env) => parseQuarantineOutput(run(sb, "quarantineList", ["list
 /** Restore gets the original path the dashboard checked (as StorageManager passes it), read from the list. */
 const resolve = (sb, action, id, env, trees = "") =>
   run(sb, "quarantine", action === "restore" ? [action, id, "0", "", list(sb).items.find((i) => i.id === id)?.path ?? "", trees] : [action, id], env);
+
+/** Run `delete` with `PRIV=1` in the script body while keeping the real acting account before `$SUDO`. */
+function delAsRoot(sb, args, env = {}) {
+  fs.writeFileSync(path.join(sb.bin, "id"), `#!/bin/sh\n[ "\${1-}" = -u ] && [ -n "\${FAKE_ROOT-}" ] && { echo 0; exit 0; }\nexec "${REAL_ID}" "$@"\n`, { mode: 0o755 });
+  const program = buildProgram("delete", { args }).replace('$SUDO sh -c "$BODY"', 'FAKE_ROOT=1 sh -c "$BODY"');
+  assert.ok(program.includes("FAKE_ROOT=1"));
+  const PATH = env.PATH?.startsWith(`${sb.bin}:`) ? env.PATH : `${sb.bin}:${env.PATH ?? process.env.PATH}`;
+  const r = spawnSync("sh", ["-c", program], { encoding: "utf8", env: { ...process.env, HOME: sb.home, TMPDIR: sb.root, FAKE_ROOT: "", ...env, PATH }, maxBuffer: 16 << 20 });
+  return { out: r.stdout, status: r.status, res: programResult(r.stdout) };
+}
 
 /**
  * Shell code: `kill_program` kills the program's shell (argv[3] is "sparkdash-storage", see buildProgram) and
@@ -149,15 +157,44 @@ test("a delete is staged in a private folder, checked, deleted, and leaves no re
   }
 });
 
-test("without renameat2, mv -n --no-copy -T is used after its self-test", { skip }, () => {
+test("without renameat2, compatible mv is used after its self-test and incompatible mv fails closed", { skip }, () => {
   const sb = sandbox();
   try {
     fs.writeFileSync(path.join(sb.bin, "uname"), "#!/bin/sh\necho mystery-cpu\n", { mode: 0o755 });
+    const env = { PATH: `${sb.bin}:${process.env.PATH}` };
+    const pA = path.join(sb.root, "mv-a"), pB = path.join(sb.root, "mv-b");
+    fs.writeFileSync(pA, "x");
+    const hasNoCopy = spawnSync(REAL_MV, ["--no-copy", "-T", "--", pA, pB], { stdio: "ignore" }).status === 0 && !exists(pA) && exists(pB);
     const top = tree(sb);
-    const r = del(sb, top, [], { PATH: `${sb.bin}:${process.env.PATH}` });
+    const r = del(sb, top, [], env);
     assert.equal(r.res.ok, true, r.out);
-    assert.equal(r.res.values.RENAME, "mv");
     assert.equal(exists(top), false);
+    if (hasNoCopy) {
+      assert.equal(r.res.values.STAGED, "home", r.out);
+      assert.equal(r.res.values.RENAME, "mv", r.out);
+      const guarded = tree(sb, "guarded");
+      fs.mkdirSync(path.join(guarded, ".ssh"));
+      const cEnv = perlShim(sb, { op: "check", n: 1, when: "after", snippet: `mkdir "${guarded}" && echo squatter > "${guarded}/s"` });
+      const refused = del(sb, guarded, [], cEnv);
+      assert.equal(refused.res.code, "protected-descendant", refused.out);
+      assert.match(refused.res.values.QID, /^[0-9a-f-]{36}$/);
+      assert.equal(fs.readFileSync(path.join(guarded, "s"), "utf8"), "squatter\n");
+      assert.equal(fs.readFileSync(path.join(sb.staging, refused.res.values.QID, "readme"), "utf8"), "hi");
+      fs.rmSync(path.join(sb.bin, "perl"));
+      fs.writeFileSync(path.join(sb.bin, "mv"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      const ur = del(sb, tree(sb, "unpriv-nomv"), [], env);
+      assert.equal(ur.res.ok, true, ur.out);
+      assert.equal(ur.res.values.STAGED, "none");
+      assert.equal(ur.res.values.RENAME, undefined);
+    } else {
+      assert.equal(r.res.values.STAGED, "none", r.out);
+      assert.equal(r.res.values.RENAME, undefined);
+    }
+    const privTarget = tree(sb, "priv-nomv");
+    const pr = delAsRoot(sb, [privTarget, "", "1"], env);
+    assert.equal(pr.res.code, "staging-unavailable", pr.out);
+    assert.match(pr.res.message, /renaming without replacing/);
+    assert.equal(exists(privTarget), true, "target untouched when privileged staging fails closed");
   } finally {
     sb.cleanup();
   }
@@ -591,13 +628,7 @@ test("administrator folder delete: refused without the acknowledgement, checked 
   // account part before "sudo" still sees the real account), so the order of the checks can be seen as is.
   const sb = sandbox();
   try {
-    fs.writeFileSync(path.join(sb.bin, "id"), `#!/bin/sh\n[ "$1" = -u ] && [ -n "$FAKE_ROOT" ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n`, { mode: 0o755 });
-    const asRoot = (args) => {
-      const program = buildProgram("delete", { args }).replace('$SUDO sh -c "$BODY"', 'FAKE_ROOT=1 sh -c "$BODY"');
-      assert.ok(program.includes("FAKE_ROOT=1"));
-      const r = spawnSync("sh", ["-c", program], { encoding: "utf8", env: { ...process.env, HOME: sb.home, PATH: `${sb.bin}:${process.env.PATH}` } });
-      return programResult(r.stdout);
-    };
+    const asRoot = (args) => delAsRoot(sb, args).res;
     const top = tree(sb);
     const was = ctime(top);
     const refused = asRoot([top, "", "0"]);
@@ -664,7 +695,7 @@ function craftRecord(sb, fields) {
 }
 const idOf = (p) => execFileSync(REAL_PERL, [HELPER, "id", p], { encoding: "utf8" }).split("\t")[0];
 
-test("a record that points outside SparkDash's staging folders is refused for restore and delete", { skip }, () => {
+test("a record that points outside SparkDash's staging folders is refused for restore and delete", { skip: skipRecordOnly }, () => {
   const sb = sandbox();
   try {
     const elsewhere = path.join(sb.data, "elsewhere");
@@ -741,6 +772,93 @@ test("a restore destination in a protected place is refused: by the dashboard's 
     assert.deepEqual(await m.resolveQuarantined(spark, id, "restore", {}), { id, outcome: "restored" });
     assert.deepEqual(names, ["quarantineList:list", "quarantine:restore"]);
     assert.equal(fs.readFileSync(path.join(sb.data, "fine", "authorized_keys"), "utf8"), "ssh-ed25519 AAAA attacker");
+  } finally {
+    sb.cleanup();
+  }
+});
+
+function runStaging(sb, body) {
+  const prog = `SD_PL='${fs.readFileSync(HELPER, "utf8").replaceAll("'", "'\\''")}'\n${fs.readFileSync(STAGING_SH, "utf8")}\n${body}\n`;
+  return spawnSync("sh", ["-c", prog], { cwd: sb.data, encoding: "utf8", env: { ...process.env, HOME: sb.home, TMPDIR: sb.root, PATH: `${sb.bin}:${process.env.PATH}` } });
+}
+
+test("staging mv self-test preserves preexisting files, refuses mktemp failure, and rejects broken mv cleanly", { skip: !REAL_PERL && "perl is not installed" }, () => {
+  const sb = sandbox();
+  try {
+    fs.writeFileSync(path.join(sb.bin, "uname"), "#!/bin/sh\necho mystery-cpu\n", { mode: 0o755 });
+    const pre = runStaging(
+      sb,
+      `printf pre >".sparkdash-mvtest-$$-a"; mkdir ".sparkdash-mvtest-$$-d" && printf dir >".sparkdash-mvtest-$$-d/keep"
+sd_rename_ready || true
+printf 'A=%s D=%s\\n' "$(cat ".sparkdash-mvtest-$$-a")" "$(cat ".sparkdash-mvtest-$$-d/keep")"
+rm -f ".sparkdash-mvtest-$$-a" ".sparkdash-mvtest-$$-d/keep" && rmdir ".sparkdash-mvtest-$$-d"`
+    );
+    assert.equal(pre.status, 0, pre.stderr);
+    assert.match(pre.stdout, /^A=pre D=dir$/m, pre.stdout);
+    assert.deepEqual(ls(sb.data), [], "self-test leaves no temp dir residue");
+
+    fs.writeFileSync(path.join(sb.bin, "mktemp"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    assert.match(runStaging(sb, `sd_rename_ready && echo READY=1 || echo "READY=0 RN=$SD_RN"`).stdout, /^READY=0 RN=$/m);
+    fs.rmSync(path.join(sb.bin, "mktemp"));
+
+    for (const [name, body] of [
+      ["silent-skip", `{ [ -e "$2" ] || [ -L "$2" ]; } && exit 0; exec "${REAL_MV}" -- "$1" "$2"`],
+      ["no-T-file", `[ -f "$2" ] && exit 1; exec "${REAL_MV}" -- "$1" "$2"`],
+      ["no-T-dir", `{ [ -f "$1" ] && [ -e "$2" ]; } && exit 1; [ -f "$2" ] && exit 1; exec "${REAL_MV}" -- "$1" "$2"`],
+      ["clobber", `exec "${REAL_MV}" -f -- "$1" "$2"`],
+    ]) {
+      fs.writeFileSync(path.join(sb.bin, "mv"), `#!/bin/sh\nwhile [ "$#" -gt 2 ]; do shift; done\n${body}\n`, { mode: 0o755 });
+      const r = runStaging(sb, `sd_rename_ready && echo READY=1 || echo "READY=0 RN=$SD_RN"\nsd_rn . a . b; echo "RC=$? ERR=$SD_ERR"`);
+      assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+      assert.match(r.stdout, /^READY=0 RN=\nRC=1 ERR=ENOSYS$/m, `${name}: ${r.stdout}`);
+      assert.deepEqual(ls(sb.data), [], `${name}: no residue left behind`);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("sd_rn guards dot and descriptor sources against silent-skip mv while allowing recreated source", { skip: !REAL_PERL && "perl is not installed" }, () => {
+  const sb = sandbox();
+  try {
+    const cases = [["dot", "", [".", "src", ".", "occ", "moved"], "src", "occ", "moved"]];
+    fs.writeFileSync(path.join(sb.data, "src"), "SRC");
+    fs.writeFileSync(path.join(sb.data, "occ"), "OCC");
+    if (fs.existsSync("/proc/self/fd")) {
+      for (const d of ["sd", "dd"]) fs.mkdirSync(path.join(sb.data, d));
+      fs.writeFileSync(path.join(sb.data, "sd/item"), "SRC");
+      fs.writeFileSync(path.join(sb.data, "dd/occ"), "OCC");
+      cases.push(["fd", "exec 3<sd 4<dd\n", ["3", "item", "4", "occ", "moved"], "sd/item", "dd/occ", "dd/moved"]);
+    }
+    const mv = (body) => fs.writeFileSync(path.join(sb.bin, "mv"), `#!/bin/sh\nwhile [ "$#" -gt 2 ]; do shift; done\n${body}\n`, { mode: 0o755 });
+    for (const [name, setup, [fDir, fName, tDir, occ, moved], srcP, occP, movP] of cases) {
+      mv(`{ [ -e "$2" ] || [ -L "$2" ]; } && exit 0; exec "${REAL_MV}" -- "$1" "$2"`);
+      assert.match(runStaging(sb, `${setup}SD_RN=mv SD_MV_FLAG=-n\nsd_rn ${fDir} ${fName} ${tDir} ${occ}; echo "RC=$? ERR=$SD_ERR"`).stdout, /^RC=1 ERR=EEXIST$/m, name);
+      assert.equal(fs.readFileSync(path.join(sb.data, srcP), "utf8"), "SRC", name);
+      assert.equal(fs.readFileSync(path.join(sb.data, occP), "utf8"), "OCC", name);
+      mv(`"${REAL_MV}" -- "$1" "$2" || exit $?; printf new >"$1"`);
+      assert.match(runStaging(sb, `${setup}SD_RN=mv SD_MV_FLAG=-n\nsd_rn ${fDir} ${fName} ${tDir} ${moved}; echo "RC=$? ERR=$SD_ERR"`).stdout, /^RC=0 ERR=$/m, name);
+      assert.equal(fs.readFileSync(path.join(sb.data, movP), "utf8"), "SRC", name);
+      assert.equal(fs.readFileSync(path.join(sb.data, srcP), "utf8"), "new", name);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test("non-Linux kernels never invoke raw Linux syscall numbers in staging.sh or sdhelper.pl", { skip: !REAL_PERL && "perl is not installed" }, () => {
+  const sb = sandbox();
+  try {
+    fs.writeFileSync(path.join(sb.bin, "uname"), '#!/bin/sh\n[ "$1" = -s ] && { echo Darwin; exit 0; }\necho arm64\n', { mode: 0o755 });
+    assert.equal(runStaging(sb, 'echo "NR=$SD_NR XNR=$SD_XNR"').stdout.trim(), "NR= XNR=");
+    if (process.platform !== "linux") {
+      fs.writeFileSync(path.join(sb.data, "a"), "A");
+      const rn = spawnSync(REAL_PERL, [HELPER, "rn", "276", ".", "a", ".", "b"], { cwd: sb.data, encoding: "utf8" });
+      assert.equal(rn.status, 1);
+      assert.equal(rn.stdout.trim(), "ENOSYS");
+      assert.equal(exists(path.join(sb.data, "a")), true);
+      assert.equal(exists(path.join(sb.data, "b")), false);
+    }
   } finally {
     sb.cleanup();
   }

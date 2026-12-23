@@ -5,10 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildProgram, parseDirsOutput, parseStatusOutput } from "../commands.js";
+import { hasGetent, skipGnuFindPrintf } from "./prerequisites.js";
 
 const runHere = (name, args = []) => execFileSync("sh", ["-c", buildProgram(name, { args })], { encoding: "utf8" });
 
-test("dirs.sh lists real folders only, not files or symbolic links", () => {
+test("dirs.sh lists real folders only, not files or symbolic links", { skip: skipGnuFindPrintf }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sd-dirs-"));
   try {
     fs.mkdirSync(path.join(root, "models"));
@@ -24,10 +25,21 @@ test("dirs.sh lists real folders only, not files or symbolic links", () => {
   }
 });
 
+test("dirs.sh reports a missing folder cleanly", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sd-dirs-missing-"));
+  try {
+    assert.equal(parseDirsOutput(runHere("dirs", [path.join(root, "nope")])).code, "not-found");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("status.sh reports this account's home and people's homes under /home", () => {
   const res = parseStatusOutput(runHere("status"));
   assert.equal(res.ok, true);
-  assert.equal(res.homeDir, os.userInfo().homedir);
+  // status.sh queries `getent passwd` on Linux and falls back to $HOME where getent is unavailable.
+  const expectedHome = process.platform === "linux" || hasGetent ? os.userInfo().homedir : (process.env.HOME || null);
+  assert.equal(res.homeDir, expectedHome);
   for (const h of res.peopleHomes) assert.match(h, /^\/home\/[^/]+$/);
 });
 

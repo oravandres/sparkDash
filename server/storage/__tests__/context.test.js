@@ -83,14 +83,25 @@ test("the real context program runs as this account and reports what this machin
     assert.equal(r.uid, process.getuid());
     assert.equal(r.account, os.userInfo().username);
     assert.equal(r.home, process.env.HOME);
-    assert.equal(r.accountHome, os.userInfo().homedir);
-    const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    assert.equal(r.bootId, boot);
-    assert.equal(r.namespaces.pid, fs.readlinkSync("/proc/self/ns/pid").replace(/\D/g, ""));
     assert.equal(r.sudo, process.getuid() === 0 ? "root" : "yes", "the fake sudo answers");
     assert.equal(r.tools.docker, true);
     assert.equal(r.tools.buildx, true);
     assert.equal(r.tools["systemd-run"], true);
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test("the real context program reads Linux boot id, namespaces and passwd home", { skip: process.platform !== "linux" && "needs Linux /proc and passwd database" }, () => {
+  const bin = fakeTools({ sudoOk: true });
+  try {
+    const out = execFileSync("/bin/sh", ["-c", buildProgram("context")], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    const r = parseContextOutput(out);
+    assert.equal(r.ok, true);
+    assert.equal(r.accountHome, os.userInfo().homedir);
+    const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    assert.equal(r.bootId, boot);
+    assert.equal(r.namespaces.pid, fs.readlinkSync("/proc/self/ns/pid").replace(/\D/g, ""));
   } finally {
     fs.rmSync(bin, { recursive: true, force: true });
   }
