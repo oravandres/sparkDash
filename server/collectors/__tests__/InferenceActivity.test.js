@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { activityUrl, approvedLabels, InferenceActivityStore, parseActivity, readActivity } from "../InferenceActivity.js";
 
 const NOW = Date.parse("2026-10-11T12:00:00Z");
@@ -210,4 +212,27 @@ test("HTTP source reads JSON but rejects redirects, errors, HTML, bad JSON and o
 test("HTTP body stalls are bounded by the five-second timeout", { timeout: 6500 }, async (t) => {
   const base = await source(t, (_req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.write("{"); });
   await assert.rejects(readActivity(base));
+});
+
+test("HTTP body stall timeout survives garbage collection during streaming", { timeout: 6500 }, async (t) => {
+  const base = await source(t, (_req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.write("{"); });
+  const moduleUrl = new URL("../InferenceActivity.js", import.meta.url).href;
+  const script = `
+    import { readActivity } from ${JSON.stringify(moduleUrl)};
+    const timer = setTimeout(() => { gc(); gc(); }, 100);
+    try {
+      await readActivity(${JSON.stringify(base)});
+      console.error("unexpectedly resolved");
+      process.exit(2);
+    } catch (err) {
+      clearTimeout(timer);
+      console.log(err.name);
+    }
+  `;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ["--expose-gc", "--input-type=module", "-e", script],
+    { timeout: 6000 },
+  );
+  assert.equal(stdout.trim(), "TimeoutError");
 });

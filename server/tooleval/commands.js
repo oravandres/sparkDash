@@ -106,20 +106,65 @@ export function secretsPayload(env) {
 }
 
 const HELPERS = `
-# A pid only counts while the run has not written its exit file and the process still looks like our wrapper
-# (guards against a recycled pid being mistaken for, or signalled as, the run).
-ours() { [ -r "/proc/$PID/cmdline" ] || return 0; tr '\\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | grep -qF -- "$X"; }
-alive() { [ "$PID" != 0 ] || return 1; [ -f "$X" ] && return 1; { kill -0 "$PID" 2>/dev/null || kill -0 -- "-$PID" 2>/dev/null; } || return 1; ours; }
+# A pid only counts while the run has not written its exit file and the live pid (or its
+# surviving process group) is positively identified as belonging to this run (fail closed).
+ours() {
+  if kill -0 "$PID" 2>/dev/null; then
+    if [ -r "/proc/$PID/cmdline" ]; then
+      tr '\\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | grep -qF -- "$X"
+      return
+    fi
+    _cmd=$(ps -w -w -o args= -p "$PID" 2>/dev/null) || return 1
+    [ -n "$_cmd" ] || return 1
+    printf '%s\\n' "$_cmd" | grep -qF -- "$X"
+    return
+  fi
+  if kill -0 -- "-$PID" 2>/dev/null; then
+    _g=$(ps -A -w -w -o pgid=,args= 2>/dev/null | awk -v g="$PID" '$1 == g { $1=""; print }') || return 1
+    [ -n "$_g" ] || return 1
+    printf '%s\\n' "$_g" | grep -qF -- "$RD"
+    return
+  fi
+  return 1
+}
+alive() { case "$PID" in ''|0|*[!0-9]*) return 1 ;; esac; [ -f "$X" ] && return 1; ours; }
+newsid() {
+  if command -v setsid >/dev/null 2>&1; then exec setsid "$@"; fi
+  if command -v perl >/dev/null 2>&1; then
+    exec perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } @ARGV or die "exec: $!"' "$@"
+  fi
+  echo "[sparkdash] neither setsid nor perl is available" >&2
+  exit 127
+}
 # Follow events (stderr JSONL) and output together; tail prints a "==> file <==" header whenever the source changes.
 follow() {
   tail -n "$1" -F "$E" "$L" 2>/dev/null &
   T=$!
+  trap 'kill "$T" 2>/dev/null' EXIT
   while alive; do sleep 1; done
   sleep 1
   kill "$T" 2>/dev/null
   wait "$T" 2>/dev/null
+  trap - EXIT
 }
 `;
+
+const PERL_TIMEOUT = String.raw`my $t=shift; my $p=fork // die "fork: $!"; if (!$p) { exec { $ARGV[0] } @ARGV or exit 127 } $SIG{ALRM}=sub { kill "TERM", $p; sleep 1; kill "KILL", $p; exit 124 }; alarm $t; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : ($? >> 8))`;
+
+const RUN_TIMEOUT = `
+run_timeout() {
+  _t="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$_t" "$@"; return; fi
+  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$_t" "$@"; return; fi
+  if command -v perl >/dev/null 2>&1; then perl -e '${PERL_TIMEOUT}' "$_t" "$@"; return; fi
+  echo "[sparkdash] timeout unavailable" >&2; return 127
+}
+`;
+
+/** Bash 3.2+ portable NUL-delimited argv decoding (macOS /bin/bash has no mapfile). */
+function readArgs(argvB64) {
+  return `ARGS=(); while IFS= read -r -d '' _a || [ -n "$_a" ]; do ARGS+=("$_a"); done < <(printf %s '${argvB64}' | base64 -d)`;
+}
 
 function dirs(runId) {
   return `
@@ -141,15 +186,17 @@ ${dirs(runId)}
 ${HELPERS}
 BIN=$(command -v tool-eval-bench) || { echo "[sparkdash] tool-eval-bench is not installed on this Spark. Use Set up on the Tool Eval page to install it."; echo "${TX}127"; exit 0; }
 if [ "$PID" != 0 ] && alive; then echo "[sparkdash] this run is already running"; echo "${TX}-1"; exit 0; fi
-mapfile -d '' -t ARGS < <(printf %s '${argvB64}' | base64 -d)
+${readArgs(argvB64)}
 ${EXPAND_HOME}
 cd "$WD" || exit 1
-rm -f "$X" "$R"; : > "$L"; : > "$E"
+rm -f "$X" "$R" "$P"; : > "$L"; : > "$E"
 printf '[sparkdash] %s\\n' "$(printf %s '${displayB64}' | base64 -d)" >> "$L"
-setsid bash -c 'X="$1"; P="$2"; shift 2; "$@"; echo $? > "$X"; rm -f "$P"' _ "$X" "$P" "$BIN" "\${ARGS[@]}" >> "$L" 2>> "$E" < /dev/null &
+newsid bash -c 'X="$1"; P="$2"; shift 2; echo $$ > "$P"; "$@"; echo $? > "$X"; rm -f "$P"' _ "$X" "$P" "$BIN" "\${ARGS[@]}" >> "$L" 2>> "$E" < /dev/null &
 PID=$!
-echo "$PID" > "$P"
+n=0; while [ ! -s "$P" ] && [ ! -f "$X" ] && kill -0 "$PID" 2>/dev/null && [ $n -lt 50 ]; do sleep 0.05; n=$((n+1)); done
+if [ -s "$P" ]; then PID=$(cat "$P" 2>/dev/null || echo "$PID"); elif [ ! -f "$X" ] && kill -0 "$PID" 2>/dev/null; then echo "$PID" > "$P"; fi
 follow "+1"
+alive || rm -f "$P"
 echo "${TX}$(cat "$X" 2>/dev/null || echo -1)"
 `, platform);
 }
@@ -172,12 +219,12 @@ export function buildStopProgram({ runId, platform } = {}) {
 ${dirs(runId)}
 ${HELPERS}
 # A run that was only just started may not have written its pid yet: give it a moment before concluding "not running".
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$P" ] || [ -f "$X" ] && break; sleep 0.5; done
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$P" ] || [ -f "$X" ] && break; sleep 0.5; done
 PID=$(cat "$P" 2>/dev/null || echo 0)
-if [ "$PID" = 0 ] || ! alive; then echo "not running"; exit 0; fi
-kill -TERM -- "-$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null
+if ! alive; then echo "not running"; exit 0; fi
+kill -TERM -- "-$PID" 2>/dev/null || { alive && kill -TERM "$PID" 2>/dev/null; }
 for i in 1 2 3 4 5 6 7 8; do alive || break; sleep 1; done
-if alive; then kill -KILL -- "-$PID" 2>/dev/null || kill -KILL "$PID" 2>/dev/null; echo "killed"; else echo "stopped"; fi
+if alive; then kill -KILL -- "-$PID" 2>/dev/null || { alive && kill -KILL "$PID" 2>/dev/null; }; echo "killed"; else echo "stopped"; fi
 `, platform);
 }
 
@@ -187,11 +234,12 @@ export function buildOnceProgram({ argvB64, wantStdin = false, nonce = "", platf
   return encodeToolEvalProgram(`
 ${wantStdin ? READ_SECRETS : ""}
 ${PATH_LINE}
+${RUN_TIMEOUT}
 BIN=$(command -v tool-eval-bench) || { echo "tool-eval-bench is not installed"; echo "${TX}127"; exit 0; }
-mapfile -d '' -t ARGS < <(printf %s '${argvB64}' | base64 -d)
+${readArgs(argvB64)}
 ${EXPAND_HOME}
 mkdir -p "${WORK_DIR}" && cd "${WORK_DIR}" || exit 1
-timeout 90 "$BIN" "\${ARGS[@]}" 2>&1 < /dev/null
+run_timeout 90 "$BIN" "\${ARGS[@]}" 2>&1 < /dev/null
 echo "${TX}$?"
 `, platform);
 }
@@ -200,8 +248,9 @@ echo "${TX}$?"
 export function buildStatusProgram({ platform } = {}) {
   return encodeToolEvalProgram(`
 ${PATH_LINE}
+${RUN_TIMEOUT}
 BIN=$(command -v tool-eval-bench); echo "BIN=\${BIN:-}"
-if [ -n "$BIN" ]; then echo "VERSION=$(timeout 20 "$BIN" --version 2>&1 | head -n 1)"; fi
+if [ -n "$BIN" ]; then echo "VERSION=$(run_timeout 20 "$BIN" --version 2>&1 | head -n 1)"; fi
 echo "UV=$(command -v uv || true)"
 echo "PYTHON=$(command -v python3 || true)"
 if command -v python3 >/dev/null 2>&1; then echo "PYTHON_VERSION=$(python3 --version 2>&1)"; fi
@@ -263,7 +312,7 @@ export function buildReadResultProgram({ runId, maxBytes = 30 * 1024 * 1024, pla
   return encodeToolEvalProgram(`
 R="${RUN_ROOT}/${runId}/result.json"
 [ -f "$R" ] || { echo "__NORESULT__"; exit 0; }
-SZ=$(wc -c < "$R")
+SZ=$(wc -c < "$R" | tr -d '[:space:]')
 [ "$SZ" -le ${maxBytes} ] || { echo "__TOOBIG__$SZ"; exit 0; }
 cat "$R"
 `, platform);

@@ -43,32 +43,51 @@ export function activityUrl(raw) {
   }
 }
 
+const REQUEST_TIMEOUT_MS = 5_000;
+
 export async function readActivity(url) {
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(5_000), redirect: "error", headers: { Accept: "application/json" },
-  });
-  if (!response.ok || !/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type") || "") ||
-    Number(response.headers.get("content-length")) > MAX_BODY_BYTES || !response.body) {
-    await response.body?.cancel();
-    throw new Error("activity-source-unavailable");
-  }
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
+  const controller = new AbortController();
+  let reader = null;
+  const timer = setTimeout(() => {
+    const err = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    controller.abort(err);
+    void reader?.cancel(err).catch(() => {});
+  }, REQUEST_TIMEOUT_MS);
+  let response;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_BODY_BYTES) {
-        await reader.cancel();
-        throw new Error("activity-source-unavailable");
-      }
-      chunks.push(value);
+    response = await fetch(url, {
+      signal: controller.signal, redirect: "error", headers: { Accept: "application/json" },
+    });
+    if (!response.ok || !/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type") || "") ||
+      Number(response.headers.get("content-length")) > MAX_BODY_BYTES || !response.body) {
+      await response.body?.cancel();
+      throw new Error("activity-source-unavailable");
     }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          await reader.cancel();
+          throw new Error("activity-source-unavailable");
+        }
+        chunks.push(value);
+      }
+      if (controller.signal.aborted) throw controller.signal.reason;
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } finally {
+      const activeReader = reader;
+      reader = null;
+      activeReader.releaseLock();
+    }
   } finally {
-    reader.releaseLock();
+    clearTimeout(timer);
+    // Keep the Response strongly reachable across streaming so Node/Undici's weak abort listener stays active.
+    void response?.status;
   }
 }
 
