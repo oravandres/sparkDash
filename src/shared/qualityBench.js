@@ -69,6 +69,18 @@ export function qualityRowUnscored(row) {
   if (!row.ok && row.finishReason === "length") return "truncated";
   return null;
 }
+
+/**
+ * Whether a saved item row can be re-run in a targeted retry: generation items that failed,
+ * errored or hit max_tokens before answering. Excludes passes, disputed items, fidelity and divergence.
+ * @param {{ category?: string | null, ok?: boolean, error?: string | null, finishReason?: string | null, disputed?: boolean | string | null } | null | undefined} row
+ */
+export function qualityRetryable(row) {
+  if (!row || typeof row !== "object") return false;
+  if (!QUALITY_GENERATION_CATEGORIES.includes(row.category)) return false;
+  if (row.disputed) return false;
+  return Boolean(row.error) || row.ok === false;
+}
 // Suite 2 ships fixed question IDs. Keep this review list independent of model answers.
 const auditReasons = new Map([
   ["mmlu-00442", "missingStatements"],
@@ -78,6 +90,7 @@ const auditReasons = new Map([
   ["mmlupro-03656", "pressure"],
   ["mmlu-13782", "spread"],
   ["mmlu-13853", "genome"],
+  ["mmlupro-08617", "rootPairs"],
 ]);
 
 export function qualityReviewReason(id, suiteVersion) {
@@ -398,6 +411,9 @@ function versionsOf(run) {
  */
 export function checkQualityComparable(a, b) {
   if (!a || !b) return { ok: true, reason: null };
+  if (a.config?.retryOf || a.config?.retryItemIds?.length || b.config?.retryOf || b.config?.retryItemIds?.length) {
+    return { ok: false, reason: "Retry runs only re-test selected failed items and cannot be compared with standard runs." };
+  }
   if (!!a.config?.boundedThinking !== !!b.config?.boundedThinking) {
     return { ok: false, reason: "These runs used different thinking policies." };
   }

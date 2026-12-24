@@ -46,7 +46,7 @@ import {
 } from "../../src/shared/qualityBench.js";
 import { formatLlmBaseUrl } from "../../src/shared/llmTarget.js";
 import { noiseSummary, planPasses, probeEngine, thinkingWarnings } from "./qualityEngine.js";
-import { qualityFamilyKey, qualityIntervals, qualityProfile } from "../../src/shared/qualityBench.js";
+import { qualityFamilyKey, qualityIntervals, qualityProfile, qualityRetryable } from "../../src/shared/qualityBench.js";
 import { runDivergenceItem } from "./qualityDivergence.js";
 import {
   compareFidelity,
@@ -96,27 +96,52 @@ export function timeoutMsForItem(item) {
   return item.category === "long" ? timeoutMsForSize(item.size) + gen : gen;
 }
 
+const badRequest = (message, status = 400) => Object.assign(new Error(message), { status });
+const trimStr = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const posInt = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : null);
+
+/** Validate raw retry fields; returns null when absent, throws 400 on any malformed value. */
+function parseRetryFields(r) {
+  if (r.retryOf === undefined && r.retryItemIds === undefined) return null;
+  const retryOf = trimStr(r.retryOf);
+  if (!retryOf || retryOf !== r.retryOf) throw badRequest("retryOf must be a non-empty benchmark id string");
+  if (!Array.isArray(r.retryItemIds) || !r.retryItemIds.length) throw badRequest("retryItemIds must be a non-empty array of item ids");
+  if (r.retryItemIds.length > 5000) throw badRequest("Too many retryItemIds");
+  const seen = new Set();
+  for (const id of r.retryItemIds) {
+    if (typeof id !== "string" || !id.trim() || id !== id.trim()) throw badRequest("retryItemIds must contain only non-empty item id strings");
+    if (seen.has(id)) throw badRequest(`Duplicate retry item id: ${id}`);
+    seen.add(id);
+  }
+  return { retryOf, retryItemIds: [...seen] };
+}
+
 /** @param {unknown} raw */
 export function normalizeQualityOptions(raw = {}) {
   const r = raw && typeof raw === "object" ? /** @type {Record<string, any>} */ (raw) : {};
-  const categories = Array.isArray(r.categories)
+  const retry = parseRetryFields(r);
+  const categories = retry ? [] : Array.isArray(r.categories)
     ? QUALITY_CATEGORIES.filter((c) => r.categories.includes(c))
     : [...QUALITY_DEFAULT_CATEGORIES];
-  let longSizes = Array.isArray(r.longSizes)
+  let longSizes = retry ? [] : Array.isArray(r.longSizes)
     ? QUALITY_LONG_SIZES.filter((s) => r.longSizes.map(Number).includes(s))
     : [...QUALITY_DEFAULT_LONG_SIZES];
   if (categories.includes("long") && !longSizes.length) longSizes = [...QUALITY_DEFAULT_LONG_SIZES];
   if (!categories.includes("long")) longSizes = [];
   const li = Number(r.longItems);
-  const longItems = Number.isInteger(li) && li >= 1 ? Math.min(li, QUALITY_MAX_LONG_ITEMS) : QUALITY_DEFAULT_LONG_ITEMS;
+  const longItems = !retry && Number.isInteger(li) && li >= 1 ? Math.min(li, QUALITY_MAX_LONG_ITEMS) : QUALITY_DEFAULT_LONG_ITEMS;
   const cc = Number(r.concurrency);
   const concurrency =
     Number.isInteger(cc) && cc >= 1 ? Math.min(cc, QUALITY_MAX_CONCURRENCY) : QUALITY_DEFAULT_CONCURRENCY;
   const label = typeof r.label === "string" ? r.label.replace(/\s+/g, " ").trim().slice(0, QUALITY_LABEL_MAX) : "";
   // Noise floor: every category runs again at the same settings, and twice more at concurrency 1
   // when the run is batched, so run-to-run and batch noise are measured beside the score.
-  const noiseFloor = r.noiseFloor === true || r.noiseFloor === "true" || r.noiseFloor === 1;
-  return { categories, longSizes, longItems, concurrency, label, noiseFloor, ...(r.boundedThinking === true ? { boundedThinking: true } : {}) };
+  const noiseFloor = !retry && (r.noiseFloor === true || r.noiseFloor === "true" || r.noiseFloor === 1);
+  return {
+    categories, longSizes, longItems, concurrency, label, noiseFloor,
+    ...(retry || {}),
+    ...(r.boundedThinking === true ? { boundedThinking: true } : {}),
+  };
 }
 
 /**
@@ -313,6 +338,9 @@ export function isResumable(record) {
   if (!record || record.status === "running" || record.status === "completed") return false;
   const c = record.config || {};
   if (c.suiteVersion !== SUITE_VERSION || c.scoringVersion !== SCORING_VERSION) return false;
+  if (c.retryOf !== undefined || c.retryItemIds !== undefined) {
+    try { if (!parseRetryFields(c)) return false; } catch { return false; }
+  }
   const total = Number(record.progress?.total) || 0;
   const done = Number(record.progress?.done) || 0;
   return total > 0 && done < total && done > 0 && Array.isArray(record.results?.items);
@@ -352,7 +380,7 @@ function publicJob(job, { full = job.status !== "running" } = {}) {
     status: job.status,
     startedAt: job.startedAt,
     completedAt: job.completedAt,
-    config: { ...job.config },
+    config: { ...job.config, ...(Array.isArray(job.config?.retryItemIds) ? { retryItemIds: [...job.config.retryItemIds] } : {}) },
     progress: { ...job.progress },
     results,
     // WP0: the engine's build record and measured capabilities (null until probed).
@@ -461,14 +489,17 @@ export class QualityBenchManager {
   getLast(sparkId, port = null) {
     const hist = this.getHistory(sparkId);
     if (!hist.length) return null;
-    if (port != null) {
+    const pickPort = (list) => {
+      if (port == null) return null;
       const p = Number(port);
-      const match = hist.find((j) => j.config?.port === p && j.results?.items?.length > 0);
+      return list.find((j) => j.config?.port === p && j.results?.items?.length > 0) || list.find((j) => j.config?.port === p) || null;
+    };
+    const standard = hist.filter((j) => !j.config?.retryOf);
+    if (port != null) {
+      const match = pickPort(standard) || pickPort(hist);
       if (match) return withResumable(match);
-      const anyPort = hist.find((j) => j.config?.port === p);
-      if (anyPort) return withResumable(anyPort);
     }
-    return withResumable(hist[0] || null);
+    return withResumable(standard[0] || hist[0] || null);
   }
 
   clearHistory(sparkId, port = null) {
@@ -489,11 +520,11 @@ export class QualityBenchManager {
 
   // ── WP4: fleet listing and reference pinning ────────────────────────────────────────────
 
-  /** Every unit's saved runs, summaries only, newest first across the fleet. */
+  /** Every unit's saved runs, summaries only, newest first across the fleet (excludes retry subsets). */
   getFleetSummaries() {
     const out = [];
     for (const [sparkId, list] of this.historyBySpark.entries()) {
-      for (const j of list) out.push({ ...summaryOf(j), sparkId });
+      for (const j of list) if (!j.config?.retryOf) out.push({ ...summaryOf(j), sparkId });
     }
     out.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
     return out;
@@ -529,12 +560,13 @@ export class QualityBenchManager {
 
   /**
    * Pin a saved run as the reference for its model family (comparisons default to it).
-   * @returns {{ ok: true, key: string } | { ok: false, reason: "missing" | "running" | "no-model" }}
+   * @returns {{ ok: true, key: string } | { ok: false, reason: "missing" | "running" | "retry" | "no-model" }}
    */
   setReference(sparkId, benchId) {
     const job = this.getJob(benchId);
     if (!job || job.sparkId !== sparkId) return { ok: false, reason: "missing" };
     if (job.status === "running") return { ok: false, reason: "running" };
+    if (job.config?.retryOf) return { ok: false, reason: "retry" };
     const key = qualityFamilyKey(job.config?.modelId);
     if (!key) return { ok: false, reason: "no-model" };
     this.references[key] = { sparkId, benchId, modelId: job.config.modelId, pinnedAt: Date.now() };
@@ -768,11 +800,89 @@ export class QualityBenchManager {
     }
   }
 
+  _resolveRetryStart({ sparkId, port, modelId, contextLength, backend, host: rawHost = null, tls: rawTls = false, liveModelId = null }, settings) {
+    const source = this.getHistory(sparkId).find((j) => j.benchId === settings.retryOf);
+    if (!source) throw badRequest("Source benchmark not found", 404);
+    if (source.status !== "completed") throw badRequest("Only completed benchmarks can be retried", 409);
+    const sc = source.config || {};
+    if (sc.retryOf) throw badRequest("Cannot retry a retry run; retry items from the original run instead");
+    if (sc.suiteVersion !== SUITE_VERSION || sc.scoringVersion !== SCORING_VERSION) {
+      throw badRequest(`Source benchmark uses suite v${sc.suiteVersion ?? 1} / scoring v${sc.scoringVersion ?? 1}; current server requires suite v${SUITE_VERSION} / scoring v${SCORING_VERSION}`);
+    }
+    if (port !== Number(sc.port)) throw badRequest("Retry port does not match source benchmark port");
+    const srcHost = trimStr(sc.host), reqHost = trimStr(rawHost);
+    if (reqHost !== srcHost || Boolean(reqHost && rawTls) !== Boolean(srcHost && sc.tls)) {
+      throw badRequest("Retry target does not match source benchmark");
+    }
+    const srcModel = trimStr(sc.modelId), reqModel = trimStr(modelId), liveModel = trimStr(liveModelId);
+    if (srcModel !== reqModel || (liveModel && srcModel && liveModel !== srcModel)) {
+      throw badRequest("Retry model does not match source benchmark");
+    }
+    const srcBackend = trimStr(source.engine?.record?.backend), reqBackend = trimStr(backend);
+    if (srcBackend && ((reqBackend && reqBackend !== srcBackend) || (srcBackend === "ds41-fast" && !reqHost && reqBackend !== srcBackend))) {
+      throw badRequest("Retry engine backend does not match source benchmark");
+    }
+    const srcCtx = posInt(sc.contextLength), reqCtx = posInt(contextLength);
+    if (srcCtx != null && reqCtx != null && reqCtx !== srcCtx) throw badRequest("Retry context length does not match source benchmark");
+
+    const sourceItems = Array.isArray(source.results?.items) ? source.results.items : [];
+    const sourceById = new Map(sourceItems.map((row) => [row.id, row]));
+    const selectedRows = settings.retryItemIds.map((id) => {
+      const row = sourceById.get(id);
+      if (!row) throw badRequest(`Unrecognized retry item id: ${id}`);
+      if (!qualityRetryable(row)) {
+        throw badRequest(row.disputed ? `Cannot retry disputed item: ${id}` : `Item is not retryable: ${id}`);
+      }
+      return row;
+    });
+
+    const categories = QUALITY_CATEGORIES.filter((c) => selectedRows.some((r) => r.category === c));
+    const srcLongSizes = Array.isArray(sc.longSizes) ? QUALITY_LONG_SIZES.filter((s) => sc.longSizes.map(Number).includes(s)) : [];
+    const longSizes = categories.includes("long")
+      ? (srcLongSizes.length ? srcLongSizes : QUALITY_LONG_SIZES.filter((s) => selectedRows.some((r) => r.category === "long" && Number(r.size) === s)))
+      : [];
+    const srcLongItems = Number(sc.longItems);
+    const longItems = Number.isInteger(srcLongItems) && srcLongItems >= 1 ? Math.min(srcLongItems, QUALITY_MAX_LONG_ITEMS) : QUALITY_DEFAULT_LONG_ITEMS;
+    const effectiveCtx = reqCtx ?? srcCtx;
+    const { run: fitLongSizes } = longSizesForContext(longSizes, effectiveCtx);
+    const canonIds = new Set(
+      generateSuite({
+        boundedThinking: settings.boundedThinking, backend: reqBackend ?? srcBackend, contextLength: effectiveCtx,
+        categories, longSizes: fitLongSizes, longItems,
+      }).map((it) => it.id)
+    );
+    for (const id of settings.retryItemIds) {
+      if (!canonIds.has(id)) throw badRequest(`Retry item is not available in the canonical suite for this context: ${id}`);
+    }
+    return { categories, longSizes, longItems, retryOf: settings.retryOf, retryItemIds: [...settings.retryItemIds], sourceBackend: srcBackend, sourceContext: srcCtx };
+  }
+
+  _prepareStart(opts) {
+    this._assertUnitFree(opts.sparkId);
+    const settings = normalizeQualityOptions(opts);
+    const p = Number(opts.port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) throw badRequest("Invalid LLM port");
+    if (settings.boundedThinking && (opts.backend !== "ds41-fast" || !(Number(opts.contextLength) >= 65536))) {
+      throw badRequest("Bounded thinking requires ds41-fast with at least 65536 context tokens");
+    }
+    const retry = settings.retryOf ? this._resolveRetryStart({ ...opts, port: p }, settings) : null;
+    const finalSettings = retry
+      ? { ...settings, categories: retry.categories, longSizes: retry.longSizes, longItems: retry.longItems, noiseFloor: false, retryOf: retry.retryOf, retryItemIds: retry.retryItemIds }
+      : settings;
+    if (!finalSettings.categories.length) throw badRequest(`Select at least one category (${QUALITY_CATEGORIES.join(", ")})`);
+    return { p, settings: finalSettings, retry };
+  }
+
+  validateStart(opts) {
+    this._prepareStart(opts);
+  }
+
   /**
    * @param {{
    *   sparkId: string, lanIp: string, port: number, modelId: string | null,
    *   contextLength?: number | null, categories?: string[], longSizes?: number[],
    *   longItems?: number, concurrency?: number, label?: string,
+   *   retryOf?: string, retryItemIds?: string[],
    *   apiKey?: string | null, resolveTarget?: Function | null,
    *   host?: string | null, tls?: boolean, owner?: { id: string, via: string } | null,
    * }} opts
@@ -781,7 +891,6 @@ export class QualityBenchManager {
     const {
       sparkId,
       lanIp,
-      port,
       modelId,
       contextLength = null,
       apiKey = null,
@@ -793,26 +902,7 @@ export class QualityBenchManager {
       unit = null,
       cost = null,
     } = opts;
-
-    this._assertUnitFree(sparkId);
-
-    const settings = normalizeQualityOptions(opts);
-    if (settings.boundedThinking && (backend !== "ds41-fast" || !(Number(contextLength) >= 65536))) {
-      const err = new Error("Bounded thinking requires ds41-fast with at least 65536 context tokens");
-      err.status = 400;
-      throw err;
-    }
-    if (!settings.categories.length) {
-      const err = new Error(`Select at least one category (${QUALITY_CATEGORIES.join(", ")})`);
-      err.status = 400;
-      throw err;
-    }
-    const p = Number(port);
-    if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      const err = new Error("Invalid LLM port");
-      err.status = 400;
-      throw err;
-    }
+    const { p, settings, retry } = this._prepareStart(opts);
     const ctx = Number(contextLength);
 
     const benchId = randomUUID();
@@ -828,8 +918,8 @@ export class QualityBenchManager {
         contextLength: Number.isFinite(ctx) && ctx > 0 ? Math.round(ctx) : null,
         suiteVersion: SUITE_VERSION,
         scoringVersion: SCORING_VERSION,
-        // WP1: only a named profile carries a headline overall; a custom category set is a partial run.
-        profile: qualityProfile(settings.categories),
+        // WP1: only a named profile carries a headline overall; a custom category set (or retry subset) is a partial run.
+        profile: retry ? "custom" : qualityProfile(settings.categories),
         ...settings,
         ...(rawHost ? { host: String(rawHost).trim(), tls: Boolean(rawTls) } : {}),
       },
@@ -838,7 +928,7 @@ export class QualityBenchManager {
         categoryDone: 0,
         categoryTotal: 0,
         done: 0,
-        total: 0,
+        total: retry ? retry.retryItemIds.length : 0,
         message: "Starting…",
       },
       results: emptyResults(),
@@ -854,6 +944,8 @@ export class QualityBenchManager {
       _resume: null,
       _inFlight: 0,
       _backend: typeof backend === "string" && backend.trim() ? backend.trim() : null,
+      _retrySourceBackend: retry?.sourceBackend ?? null,
+      _retrySourceContext: retry?.sourceContext ?? null,
       _apiKey: apiKey != null && String(apiKey).trim() ? String(apiKey).trim() : null,
       _resolveTarget: typeof resolveTarget === "function" ? resolveTarget : null,
       _closeTarget: null,
@@ -913,12 +1005,15 @@ export class QualityBenchManager {
       throw err;
     }
     if (!isResumable(record)) {
+      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined;
       const err = new Error(
         record.status === "completed"
           ? "This run finished; nothing to resume"
           : record.config?.suiteVersion !== SUITE_VERSION || record.config?.scoringVersion !== SCORING_VERSION
             ? "This run was scored by an older suite; its rows cannot be continued with the current rules"
-            : "This run has no scored rows to continue from"
+            : badRetry
+              ? "This retry run has an invalid item selection and cannot be resumed"
+              : "This run has no scored rows to continue from"
       );
       err.status = 409;
       throw err;
@@ -931,10 +1026,21 @@ export class QualityBenchManager {
       err.status = 409;
       throw err;
     }
+    const isRetry = Boolean(record.config?.retryOf);
+    if (isRetry) {
+      const srcBackend = trimStr(record.engine?.record?.backend), liveBackend = trimStr(opts?.backend);
+      if (srcBackend && liveBackend && liveBackend !== srcBackend) throw badRequest("Engine backend does not match this retry run", 409);
+      const liveModel = trimStr(opts?.modelId);
+      if (liveModel && record.config?.modelId && liveModel !== record.config.modelId) throw badRequest("Served model does not match this retry run", 409);
+      const liveCtx = posInt(opts?.contextLength);
+      if (liveCtx != null && record.config?.contextLength != null && liveCtx !== Number(record.config.contextLength)) {
+        throw badRequest("Served context does not match this retry run", 409);
+      }
+    }
 
     const now = Date.now();
     const keep = (rows) => (Array.isArray(rows) ? rows.filter((r) => r && r.category !== "fidelity") : []);
-    const passes = Array.isArray(record.results.passes)
+    const passes = !isRetry && Array.isArray(record.results.passes)
       ? record.results.passes.map((p) => ({ index: p.index, kind: p.kind, concurrency: p.concurrency, items: keep(p.items) }))
       : undefined;
     const items = keep(record.results.items);
@@ -946,7 +1052,10 @@ export class QualityBenchManager {
       status: "running",
       startedAt: record.startedAt,
       completedAt: null,
-      config: { ...record.config },
+      config: {
+        ...record.config,
+        ...(isRetry ? { profile: "custom", noiseFloor: false, retryItemIds: [...record.config.retryItemIds] } : {}),
+      },
       progress: {
         currentCategory: null,
         categoryDone: 0,
@@ -971,6 +1080,8 @@ export class QualityBenchManager {
       _resume: null,
       _inFlight: 0,
       _backend: backend,
+      _retrySourceBackend: isRetry ? (record.engine?.record?.backend ?? null) : null,
+      _retrySourceContext: isRetry && Number(record.config?.contextLength) > 0 ? Number(record.config.contextLength) : null,
       _apiKey: opts.apiKey != null && String(opts.apiKey).trim() ? String(opts.apiKey).trim() : null,
       _resolveTarget: typeof opts.resolveTarget === "function" ? opts.resolveTarget : null,
       _closeTarget: null,
@@ -1064,7 +1175,7 @@ export class QualityBenchManager {
   _updateSummary(job) {
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf ? null : overallPct;
     // Early warning while the run is still going, so a model that ignores "thinking off" is
     // noticed after ten rows rather than after a wasted hour.
     job.results.warnings = thinkingWarnings(job.results.items);
@@ -1077,7 +1188,7 @@ export class QualityBenchManager {
     job.results.items.sort(bySuite);
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf ? null : overallPct;
     job.results.warnings = thinkingWarnings(job.results.items, { final: true });
     // WP1 intervals: the overall's stratified bootstrap and the prompt-clustered long-recall interval.
     const intervals = qualityIntervals(job.results.items);
@@ -1144,6 +1255,7 @@ export class QualityBenchManager {
             apiKey: job._apiKey,
             signal,
             backend: job._backend,
+            logprobs: !job.config.retryOf,
           });
         } catch (err) {
           job.engine = { record: null, capabilities: null, error: err?.message || String(err), probedAt: Date.now() };
@@ -1151,6 +1263,12 @@ export class QualityBenchManager {
         if (!job.config.modelId && job.engine?.record?.modelId) job.config.modelId = job.engine.record.modelId;
         if (job.config.contextLength == null && job.engine?.record?.contextLength) {
           job.config.contextLength = job.engine.record.contextLength;
+        }
+        if (job.config.retryOf) {
+          const rec = job.engine?.record;
+          if (rec?.modelId && job.config.modelId && rec.modelId !== job.config.modelId) throw new Error(`Served model (${rec.modelId}) does not match retry target (${job.config.modelId})`);
+          if (rec?.backend && job._retrySourceBackend && rec.backend !== job._retrySourceBackend) throw new Error(`Served engine (${rec.backend}) does not match retry source (${job._retrySourceBackend})`);
+          if (rec?.contextLength && job._retrySourceContext && rec.contextLength !== job._retrySourceContext) throw new Error(`Served context (${rec.contextLength}) does not match retry source (${job._retrySourceContext})`);
         }
       }
 
@@ -1164,6 +1282,15 @@ export class QualityBenchManager {
         longSizes,
         longItems: job.config.longItems,
       });
+      if (job.config.retryOf || job.config.retryItemIds !== undefined) {
+        const retry = parseRetryFields(job.config);
+        if (!retry) throw new Error("Invalid retry configuration");
+        const allowed = new Set(retry.retryItemIds);
+        items = items.filter((it) => allowed.has(it.id));
+        if (items.length !== allowed.size) {
+          throw new Error("Selected retry items could not be regenerated from the canonical suite");
+        }
+      }
       // WP2 fidelity: only where the probe measured prompt logprobs; "unsupported" is reported on
       // the run, never run into eight errors.
       const fidelityItems = items.filter((it) => it.category === "fidelity");
@@ -1185,7 +1312,7 @@ export class QualityBenchManager {
         }
       }
       job._suiteOrder = items.map((it) => it.id);
-      const passes = planPasses(job.config.concurrency, job.config.noiseFloor);
+      const passes = planPasses(job.config.concurrency, job.config.retryOf ? false : job.config.noiseFloor);
       if (passes.length > 1) {
         // A resumed run brings the rows its extra passes already scored.
         const prior = Array.isArray(job.results.passes) ? job.results.passes : [];

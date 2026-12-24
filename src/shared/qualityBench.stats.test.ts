@@ -140,14 +140,31 @@ describe("WP1 statistics", () => {
 });
 
 it("audits only pinned suite 2 questions and excludes passes and misses symmetrically", async () => {
-  const { qualityAudit, checkQualityComparable } = await import("./qualityBench.js");
+  const { qualityAudit, qualityReviewReason, qualityRetryable, checkQualityComparable } = await import("./qualityBench.js");
   const items = [
     row("mmlu-00442", "mmlu", false), row("mmlu-13853", "mmlu", true),
+    row("mmlupro-08617", "mmlupro", false),
     row("mmlu-00124", "mmlu", true), row("mmlupro-11788", "mmlupro", false, { error: "timeout" }),
     row("mmlupro-12026", "mmlupro", false, { finishReason: "length" }),
     row("mmlupro-12345", "mmlupro", false), row("div-tool-01", "divergence", true),
   ];
-  expect(qualityAudit(items, 2)).toMatchObject({ excluded: 2, pct: 50, passed: 1, scored: 2 });
+  expect(qualityReviewReason("mmlupro-08617", 2)).toBe("rootPairs");
+  expect(qualityReviewReason("mmlupro-08617", 1)).toBeNull();
+  expect(qualityAudit(items, 2)).toMatchObject({ excluded: 3, pct: 50, passed: 1, scored: 2 });
   expect(qualityAudit(items, 1)).toBeNull();
   expect(checkQualityComparable({ config: { boundedThinking: true } }, { config: {} }).ok).toBe(false);
+  expect(checkQualityComparable({ config: { retryOf: "src-1", retryItemIds: ["tok-rev-01"] } }, { config: {} }).ok).toBe(false);
+  expect(compareQualityRuns({ config: { retryOf: "src-1", retryItemIds: ["tok-rev-01"] }, results: { items: [row("tok-rev-01", "tokenizer", true)] } }, { config: {}, results: { items: [row("tok-rev-01", "tokenizer", false)] } })).toEqual([]);
+  expect(compareQualityOverall({ config: { retryOf: "src-1", retryItemIds: ["tok-rev-01"] }, results: { items: [row("tok-rev-01", "tokenizer", true)] } }, { config: {}, results: { items: [row("tok-rev-01", "tokenizer", false)] } })).toBeNull();
+  // qualityRetryable: generation wrong/cutoff/error are retryable; passes, disputed, fidelity and divergence are not.
+  expect(qualityRetryable(row("tok-rev-01", "tokenizer", false))).toBe(true);
+  expect(qualityRetryable(row("mmlupro-12026", "mmlupro", false, { finishReason: "length" }))).toBe(true);
+  expect(qualityRetryable(row("math500-001", "math500", false, { finishReason: "length" }))).toBe(true);
+  expect(qualityRetryable(row("qa-fixed-01", "qa", false, { error: "timeout" }))).toBe(true);
+  expect(qualityRetryable(row("qa-fixed-01", "qa", true))).toBe(false);
+  expect(qualityRetryable(row("qa-fixed-01", "qa", true, { finishReason: "length" }))).toBe(false);
+  expect(qualityRetryable(row("gsm8k-0952", "gsm8k", false, { disputed: true }))).toBe(false);
+  expect(qualityRetryable(row("fid-doc", "fidelity", false, { error: "boom" }))).toBe(false);
+  expect(qualityRetryable(row("div-tool-01", "divergence", false))).toBe(false);
+  expect(qualityRetryable(null)).toBe(false);
 });

@@ -197,7 +197,8 @@
       "overflow":"The key describes storage exhaustion instead of integer overflow.",
       "pressure":"The keyed pressure conflicts with standard atmospheric pressure at 11 km.",
       "spread":"The key calls global spread endemic.",
-      "genome":"The key conflicts with the segmented double-stranded RNA genome."
+      "genome":"The key conflicts with the segmented double-stranded RNA genome.",
+      "rootPairs":"The question asks for a single count of positive roots, but the options give unexplained pairs."
     },
     "noiseFloor":"Noise floor", "noiseFloorTitle":"Run every category again at the same settings, and twice more at concurrency 1 when the run is batched, so run-to-run and batch noise are measured beside the score (2–4× the requests)",
     "noiseHead":"Noise floor", "noiseHint":"Extra passes paired with the primary pass item by item. Flipped — the verdict changed; identical — the reply was byte-identical.",

@@ -2010,16 +2010,19 @@ async function qualityRunContext(spark, body) {
   const port = target.port;
   // Model id + context length from the live probe; the job falls back to /v1/models.
   let modelId = body?.modelId || null;
+  let liveModelId = null;
   let contextLength = null;
   let backend = null;
   if (!target.custom && monitor) {
     const snap = monitor.snapshot();
     const llmList = Array.isArray(snap?.metrics?.llm) ? snap.metrics.llm : [];
     const portIndex = ports.indexOf(port);
+    const portLlm = portIndex >= 0 ? llmList[portIndex] : null;
     const llm =
-      (portIndex >= 0 ? llmList[portIndex] : null) ||
+      portLlm ||
       llmList.find((m) => m?.available) ||
       llmList[0];
+    liveModelId = portLlm?.modelId || (ports.length === 1 ? llm?.modelId || null : null);
     if (!modelId) modelId = llm?.modelId || null;
     contextLength = llm?.contextLength ?? null;
     backend = typeof llm?.backend === "string" ? llm.backend : null;
@@ -2051,7 +2054,7 @@ async function qualityRunContext(spark, body) {
     };
   }
 
-  return { target, port, modelId, contextLength, backend, cost };
+  return { target, port, modelId, liveModelId, contextLength, backend, cost };
 }
 
 app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
@@ -2061,9 +2064,17 @@ app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   if (!qualityBenchAllowed(spark, res)) return;
-  const options = normalizeQualityOptions(req.body || {});
-  if (!options.categories.length) {
+  let options;
+  try {
+    options = normalizeQualityOptions(req.body || {});
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+  if (!options.retryOf && !options.categories.length) {
     return res.status(400).json({ error: "Select at least one category" });
+  }
+  if (options.retryOf && !qualityBenchManager.getHistory(spark.id).some((j) => j.benchId === options.retryOf)) {
+    return res.status(404).json({ error: "Source benchmark not found" });
   }
   let ctx;
   try {
@@ -2071,29 +2082,18 @@ app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message });
   }
-  const { target, port, modelId, contextLength, backend, cost } = ctx;
-
+  const { target, port, modelId, liveModelId, contextLength, backend, cost } = ctx;
+  const startArgs = {
+    sparkId: spark.id, lanIp: llmProbeHost(spark), port, modelId, liveModelId, contextLength, backend,
+    unit: { id: spark.id, name: spark.name || spark.id }, cost, ...options,
+    apiKey: target.apiKey, host: target.host, tls: target.tls, resolveTarget: target.resolveTarget,
+  };
   try {
+    qualityBenchManager.validateStart(startArgs);
     if (!consumeBenchStartQuota(req, res)) return;
-    const job = qualityBenchManager.start({
-      sparkId: spark.id,
-      lanIp: llmProbeHost(spark),
-      port,
-      modelId,
-      contextLength,
-      backend,
-      unit: { id: spark.id, name: spark.name || spark.id },
-      cost,
-      ...options,
-      apiKey: target.apiKey,
-      host: target.host,
-      tls: target.tls,
-      resolveTarget: target.resolveTarget,
-    });
-    res.status(202).json(job);
+    res.status(202).json(qualityBenchManager.start(startArgs));
   } catch (err) {
-    const status = err.status || 500;
-    res.status(status).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
@@ -2204,8 +2204,7 @@ app.put("/api/quality-bench/reference", (req, res) => {
   const out = qualityBenchManager.setReference(sparkId, benchId);
   if (!out.ok) {
     const status = out.reason === "missing" ? 404 : 409;
-    const message =
-      out.reason === "missing" ? "Benchmark not found" : out.reason === "running" ? "This run is still in flight" : "The run has no model id to pin by";
+    const message = out.reason === "missing" ? "Benchmark not found" : out.reason === "running" ? "This run is still in flight" : out.reason === "retry" ? "Retry runs cannot be pinned as a model reference" : "The run has no model id to pin by";
     return res.status(status).json({ error: message });
   }
   res.json({ ok: true, key: out.key, references: qualityBenchManager.getReferences() });
@@ -2287,12 +2286,17 @@ app.post("/api/sparks/:id/llm/quality-bench/:benchId/resume", async (req, res) =
     return res.status(err.status || 400).json({ error: err.message });
   }
   try {
+    if (job.config.retryOf && !ctx.target.custom && ctx.liveModelId && job.config.modelId && ctx.liveModelId !== job.config.modelId) {
+      return res.status(409).json({ error: "Served model does not match this retry run" });
+    }
     if (!consumeBenchStartQuota(req, res)) return;
     const started = qualityBenchManager.resumeRun(spark.id, job.benchId, {
       lanIp: llmProbeHost(spark),
       apiKey: ctx.target.apiKey,
       resolveTarget: ctx.target.resolveTarget,
       backend: ctx.backend,
+      modelId: ctx.liveModelId,
+      contextLength: ctx.contextLength,
       unit: { id: spark.id, name: spark.name || spark.id },
       cost: ctx.cost,
     });
