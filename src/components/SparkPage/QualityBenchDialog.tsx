@@ -75,6 +75,8 @@ import {
 import { compareDivergence } from "../../shared/qualityDivergence.js";
 import { plainVerdict, type AreaVerdict } from "./qualityVerdict";
 import { QUALITY_CATEGORY_INFO } from "./qualityCategoryInfo";
+import { QualityRetryComparison, QualityRetryReview } from "./QualityRetryPanel";
+import { buildRetryRequest, canBoundRetryTarget, isRetryJob, retryableRows } from "./qualityRetry";
 import { HistoryTable, PageCard, PageEmpty, PageLayout } from "../bench/sparkdash/pageParts";
 import { qualityHistoryRow } from "../bench/sparkdash/historyRows";
 import { formatContextSize } from "../../shared/prefillBench.js";
@@ -182,9 +184,9 @@ function jobProfile(job: QualityBenchJob): "default" | "full" | "fidelity" | "cu
   return job.config.profile ?? qualityProfile(job.config.categories);
 }
 
-/** The headline overall and its interval; null for a partial run (WP1). */
+/** The headline overall and its interval; null for a partial or retry subset run (WP1). */
 function overallOf(job: QualityBenchJob): { pct: number | null; ci: [number, number] | null } {
-  if (jobProfile(job) === "custom") return { pct: null, ci: null };
+  if (isRetryJob(job) || jobProfile(job) === "custom") return { pct: null, ci: null };
   const pct = job.results.overallPct;
   if (pct == null) return { pct: null, ci: null };
   const ci = job.results.overallCi ?? (job.results.items?.length ? overallBootstrapCi(job.results.items) : null);
@@ -264,9 +266,11 @@ function buildShareText(
   lines.push(`${model}${job.config.label ? ` [${job.config.label}]` : ""} | quality bench`);
   const overall = overallOf(job);
   lines.push(
-    overall.pct == null
-      ? `Partial run (${Object.keys(job.results.categories ?? {}).map((c) => QUALITY_CATEGORY_LABELS[c as QualityCategory]).join(", ")}) — no headline overall`
-      : `Overall ${pct(overall.pct)}${overall.ci ? ` (95% CI ${formatCi(overall.ci)})` : ""} (mean of category %, ${jobProfile(job)} profile)`
+    isRetryJob(job)
+      ? `Retry subset (${job.config.retryItemIds?.length ?? job.results.items?.length ?? 0} items from ${job.config.retryOf || "parent"}) — not a full-suite overall`
+      : overall.pct == null
+        ? `Partial run (${Object.keys(job.results.categories ?? {}).map((c) => QUALITY_CATEGORY_LABELS[c as QualityCategory]).join(", ")}) — no headline overall`
+        : `Overall ${pct(overall.pct)}${overall.ci ? ` (95% CI ${formatCi(overall.ci)})` : ""} (mean of category %, ${jobProfile(job)} profile)`
   );
   for (const w of job.results.warnings ?? []) {
     lines.push(`WARNING thinking off not honoured in ${QUALITY_CATEGORY_LABELS[w.category]}: ${w.reasoningRows}/${w.rows} replies carried reasoning, ${w.truncated} cut off`);
@@ -1196,7 +1200,7 @@ function DisagreementTable({ job, compareJob }: { job: QualityBenchJob; compareJ
 function ItemTable({ job }: { job: QualityBenchJob }) {
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
-  const reviewReasons = {
+  const reviewReasons: Record<string, string> = {
     missingStatements: t("quality.review.missingStatements"),
     missingEnergy: t("quality.review.missingEnergy"),
     trainTest: t("quality.review.trainTest"),
@@ -1420,7 +1424,7 @@ export function QualityBenchDialog({
   const qualityCategories = useQualityCategoryLabels();
   const shareCardLabels = useShareCardLabels();
   const qualityCategoryHints = useQualityCategoryHints();
-  const historyLabels = { peakAt: t("history.peakAt"), streamAtOne: t("history.streamAtOne"), startContext: t("history.startContext"), bestAt: t("history.bestAt"), category: t("history.category"), categories: t("history.categories") };
+  const historyLabels = { peakAt: t("history.peakAt"), streamAtOne: t("history.streamAtOne"), startContext: t("history.startContext"), bestAt: t("history.bestAt"), category: t("history.category"), categories: t("history.categories"), retrySubset: t("history.retrySubset") };
   const isPage = variant === "page";
   const open = isPage || openProp;
   const [categories, setCategories] = useState<QualityCategory[]>([...QUALITY_DEFAULT_CATEGORIES]);
@@ -1441,6 +1445,7 @@ export function QualityBenchDialog({
   const [compareJob, setCompareJob] = useState<QualityBenchJob | null>(null);
   /** WP4: the fidelity comparison the card fetched, shared with the quant dashboard. */
   const [fidelityCmp, setFidelityCmp] = useState<QualityFidelityCompare | null>(null);
+  const [retryReviewJobId, setRetryReviewJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Which category's "How it works" panel is open.
   const [infoFor, setInfoFor] = useState<QualityCategory | null>(null);
@@ -1613,6 +1618,8 @@ export function QualityBenchDialog({
   }, [open, sparkId, benchPort, startPolling, stopPoll]);
 
   useEffect(() => () => stopPoll(), [stopPoll]);
+  useEffect(() => { setRetryReviewJobId(null); }, [sparkId, benchPort, open, job?.benchId]);
+  const currentIsRetry = isRetryJob(job);
   useEffect(() => {
     if (open) refreshFleet();
   }, [open, refreshFleet]);
@@ -1623,7 +1630,7 @@ export function QualityBenchDialog({
   );
   // WP4: a finished run defaults its comparison to the pinned reference of its model family.
   useEffect(() => {
-    if (!job || job.status === "running" || compareId || autoRefFor.current === job.benchId) return;
+    if (!job || job.status === "running" || isRetryJob(job) || compareId || autoRefFor.current === job.benchId) return;
     const ref = references[qualityFamilyKey(job.config.modelId)];
     if (!ref || ref.benchId === job.benchId) return;
     autoRefFor.current = job.benchId;
@@ -1704,8 +1711,27 @@ export function QualityBenchDialog({
     return () => clearInterval(t);
   }, [isPage, sparkId, benchPort, startPolling]);
 
+  const retryCandidates = useMemo(() => (job?.status === "completed" && !currentIsRetry ? retryableRows(job) : []), [job, currentIsRetry]);
+  const canBoundRetry = useMemo(() => (job ? canBoundRetryTarget(job, engine, contextLength, benchPort, remoteTarget) : false), [job, engine, contextLength, benchPort, remoteTarget]);
+  const retryReviewOpen = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && retryReviewJobId === job.benchId);
+  const canRetryJob = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && !starting && retryCandidates.length > 0);
+  const handleOpenRetryReview = () => { if (job && canRetryJob) { setError(null); setRetryReviewJobId(job.benchId); } };
+
+  const handleStartRetry = async (selectedIds: string[], retryBounded: boolean, labelText: string) => {
+    if (!job || retryReviewJobId !== job.benchId || currentIsRetry || startLockRef.current || isRunning) return;
+    const req = buildRetryRequest(job, selectedIds, canBoundRetry && retryBounded, benchPort, modelId, labelText);
+    if (!req.retryItemIds?.length) return;
+    startLockRef.current = true; setStarting(true); setError(null);
+    try {
+      const started = await startQualityBench(sparkId, req);
+      setRetryReviewJobId(null); setJob(started); setCompareId(""); startPolling(started.benchId);
+      if (isPage) refreshHistory();
+    } catch (err: unknown) { setError(err instanceof Error ? err.message : String(err)); }
+    finally { startLockRef.current = false; setStarting(false); }
+  };
+
   const handleStart = async () => {
-    if (startLockRef.current) return;
+    if (startLockRef.current || retryReviewOpen) return;
     const sizes = longSizes.filter(sizeFits);
     if (categories.includes("long") && sizes.length === 0) {
       setError("Select at least one long-context size that fits this model");
@@ -1831,6 +1857,7 @@ export function QualityBenchDialog({
   // History rows are summaries; fetch the full run (per-item rows) before showing it.
   const handleView = (id: string) => {
     if (isRunning) return;
+    setRetryReviewJobId(null);
     setError(null);
     void getQualityBench(sparkId, id)
       .then((j) => {
@@ -1848,14 +1875,14 @@ export function QualityBenchDialog({
   const showConfig = (isPage || !job) && !loadingLast;
   const showResults = job && job.status !== "running";
   const scopePorts = [...new Set([...seenPorts, benchPort, ...(historyScope === "all" ? [] : [historyScope])])].sort((a, b) => a - b);
-  const compareChoices = history.filter((h) => h.benchId !== job?.benchId);
+  const compareChoices = history.filter((h) => h.benchId !== job?.benchId && !isRetryJob(h));
   // WP4: runs on other units, the pinned reference of this run's family, and the pin action.
   const familyKey = qualityFamilyKey(job?.config.modelId);
   const pinnedRef = familyKey ? references[familyKey] : undefined;
   const isReference = Boolean(job && pinnedRef && pinnedRef.benchId === job.benchId);
-  const fleetChoices = fleetRuns.filter((r) => r.benchId !== job?.benchId && (r.results?.itemCount ?? 0) > 0);
+  const fleetChoices = fleetRuns.filter((r) => r.benchId !== job?.benchId && !isRetryJob(r) && (r.results?.itemCount ?? 0) > 0);
   const handlePin = async () => {
-    if (!job || job.status === "running") return;
+    if (!job || job.status === "running" || currentIsRetry) return;
     try {
       if (isReference && familyKey) await clearQualityReference(familyKey);
       else await setQualityReference(sparkId, job.benchId);
@@ -1865,11 +1892,12 @@ export function QualityBenchDialog({
     }
   };
   const pinButton =
-    job && job.status !== "running" && (job.results?.items?.length ?? 0) > 0 ? (
+    job && job.status !== "running" && !currentIsRetry && (job.results?.items?.length ?? 0) > 0 ? (
       <button type="button" className="btn btn--sm btn--ghost" onClick={() => void handlePin()} title={t("quality.pinTitle")}>
         {isReference ? t("quality.unpinReference") : t("quality.pinReference")}
       </button>
     ) : null;
+  const retryButton = canRetryJob && !retryReviewOpen ? <button type="button" className="btn btn--sm btn--primary" onClick={handleOpenRetryReview} title={t("quality.retry.buttonTitle")}>{t("quality.retry.button")}</button> : null;
   const hasItems = (job?.results?.items?.length ?? 0) > 0;
 
   const pauseLabel = job?.paused ? t("quality.resumeRun") : t("quality.pauseRun");
@@ -1890,7 +1918,7 @@ export function QualityBenchDialog({
           {starting ? t("quality.starting") : t("quality.resumeSaved", { count: job.progress.done })}
         </button>
       ) : null}
-      <button type="button" className={`btn ${job?.resumable ? "" : "btn--primary"}`} onClick={() => void handleStart()} disabled={starting || categories.length === 0}>
+      <button type="button" className={`btn ${job?.resumable ? "" : "btn--primary"}`} onClick={() => void handleStart()} disabled={starting || categories.length === 0 || retryReviewOpen}>
         {starting ? t("quality.starting") : t("quality.run")}
       </button>
     </>
@@ -2108,6 +2136,7 @@ export function QualityBenchDialog({
                   />
                 </label>
                 {isPage ? <div className="qrun__go">{runControl}</div> : null}
+                {canBound && <p className="qrun__note">{t("quality.boundedOptInHint")}</p>}
               </div>
             </section>
           )}
@@ -2143,6 +2172,12 @@ export function QualityBenchDialog({
                 </div>
                 {job.progress.message ? <p className="bench-sheet__hint">{job.progress.message}</p> : null}
               </div>
+              {currentIsRetry && (
+                <div className="q-retry__badges">
+                  <span className="q-ref-badge">{t("quality.retry.subsetBadge", { count: job.config.retryItemIds?.length ?? job.progress.total })}</span>
+                  {job.config.boundedThinking ? <span className="q-note-tag">{t("quality.boundedThinking")}</span> : null}
+                </div>
+              )}
               <RunWarnings job={job} />
               <CategoryTable job={job} />
             </section>
@@ -2168,6 +2203,12 @@ export function QualityBenchDialog({
               <EngineLine job={job} />
               <RunWarnings job={job} />
 
+              {retryReviewOpen && <QualityRetryReview key={job.benchId} sourceJob={job} rows={retryCandidates} canBound={canBoundRetry} submitting={starting} onCancel={() => setRetryReviewJobId(null)} onSubmit={(ids, bounded, lbl) => void handleStartRetry(ids, bounded, lbl)} />}
+
+              {currentIsRetry ? (
+                <><QualityRetryComparison sparkId={sparkId} job={job} onOpenParent={handleView} />{hasItems && <ItemTable job={job} />}</>
+              ) : (
+                <>
               {hasItems && (compareChoices.length > 0 || fleetChoices.length > 0) && (
                 <label className="q-pick">
                   <span>{t("quality.compareWith")}</span>
@@ -2229,6 +2270,8 @@ export function QualityBenchDialog({
               <p className="bench-legend">
                 {t("quality.legendV2")}
               </p>
+                </>
+              )}
             </section>
           )}
     </>
@@ -2275,6 +2318,7 @@ export function QualityBenchDialog({
             title={t("dialog.results")}
             tools={
               <>
+                {retryButton}
                 {pinButton}
                 {copyButton}
                 <button
@@ -2323,7 +2367,7 @@ export function QualityBenchDialog({
               activeId={job?.benchId ?? null}
               labelHeader={t("quality.label")}
               onView={handleView}
-              onCompare={showResults && hasItems ? setCompareId : undefined}
+              onCompare={showResults && hasItems && !currentIsRetry ? setCompareId : undefined}
               compareId={compareId}
               onDelete={(id) => void handleDelete(id)}
               busy={isRunning || starting}
@@ -2386,13 +2430,17 @@ export function QualityBenchDialog({
               </button>
             </>
           ) : job ? (
+            retryReviewOpen ? (
+              <button type="button" className="bench-btn bench-btn--ghost" onClick={onClose} disabled={starting}>{t("dialog.close")}</button>
+            ) : (
             <>
+              {canRetryJob && <button type="button" className="bench-btn bench-btn--primary" onClick={handleOpenRetryReview} title={t("quality.retry.buttonTitle")}>{t("quality.retry.button")}</button>}
               {job.resumable && (
                 <button type="button" className="bench-btn bench-btn--primary" onClick={() => void handleResumeRun()} disabled={starting} title={t("quality.resumeRunTitle")}>
                   {t("quality.resumeSaved", { count: job.progress.done })}
                 </button>
               )}
-              {hasItems && (
+              {hasItems && !currentIsRetry && (
                 <button type="button" className="bench-btn bench-btn--ghost" onClick={() => void handlePin()} title={t("quality.pinTitle")}>
                   {isReference ? t("quality.unpinReference") : t("quality.pinReference")}
                 </button>
@@ -2440,6 +2488,7 @@ export function QualityBenchDialog({
                 {t("dialog.runAgain")}
               </button>
             </>
+            )
           ) : (
             <>
               <button type="button" className="bench-btn bench-btn--ghost" onClick={onClose}>

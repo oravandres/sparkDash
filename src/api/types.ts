@@ -2548,6 +2548,9 @@ export interface QualityBenchConfig {
   /** WP0: the run repeats every category (and runs it serially when batched) to measure noise. */
   noiseFloor?: boolean;
   boundedThinking?: boolean;
+  /** Targeted retry subset of a completed parent run; absent on ordinary jobs. */
+  retryOf?: string;
+  retryItemIds?: string[];
   /** WP1: "default" | "full" carry a headline overall; "custom" is a partial run. Absent on old runs. */
   profile?: "default" | "full" | "fidelity" | "custom";
   host?: string;
@@ -2872,6 +2875,8 @@ export interface StartQualityBenchRequest {
   label?: string;
   noiseFloor?: boolean;
   boundedThinking?: boolean;
+  retryOf?: string;
+  retryItemIds?: string[];
   modelId?: string | null;
   host?: string;
   tls?: boolean;
