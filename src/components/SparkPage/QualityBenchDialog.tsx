@@ -1204,6 +1204,7 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
     pressure: t("quality.review.pressure"),
     spread: t("quality.review.spread"),
     genome: t("quality.review.genome"),
+    rootPairs: t("quality.review.rootPairs"),
   };
   const [filter, setFilter] = useState<QualityCategory | "all" | "failed">("all");
   const items = job.results.items ?? [];

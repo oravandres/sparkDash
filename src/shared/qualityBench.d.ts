@@ -18,6 +18,10 @@ export declare function qualityRowUnscored(
   row: { ok?: boolean; error?: string | null; finishReason?: string | null; disputed?: boolean | string | null } | null | undefined
 ): "error" | "truncated" | "disputed" | null;
 
+export declare function qualityRetryable(
+  row: { category?: string | null; ok?: boolean; error?: string | null; finishReason?: string | null; disputed?: boolean | string | null } | null | undefined
+): boolean;
+
 export interface QualityCompareRow {
   category: QualityCategoryId;
   pctA: number | null;
@@ -85,7 +89,7 @@ export function compareQualityOverall(
 ): QualityCompareOverall | null;
 
 export interface QualityComparable {
-  config?: { suiteVersion?: number; scoringVersion?: number; boundedThinking?: boolean } | null;
+  config?: { suiteVersion?: number; scoringVersion?: number; boundedThinking?: boolean; retryOf?: string; retryItemIds?: string[] } | null;
   results?: {
     categories?: Partial<
       Record<string, { passed: number; total: number; pct: number | null; coveragePct?: number | null; budgetedPct?: number | null }>
@@ -127,7 +131,7 @@ export function gradedBootstrapCi(
 ): [number, number] | null;
 
 
-export function qualityReviewReason(id: string, suiteVersion?: number): "missingStatements" | "missingEnergy" | "trainTest" | "overflow" | "pressure" | "spread" | "genome" | null;
+export function qualityReviewReason(id: string, suiteVersion?: number): "missingStatements" | "missingEnergy" | "trainTest" | "overflow" | "pressure" | "spread" | "genome" | "rootPairs" | null;
 export function qualityAudit(
   items: Array<{ id: string; category: string; ok: boolean; finishReason?: string | null; error?: string | null }> | undefined,
   suiteVersion?: number
