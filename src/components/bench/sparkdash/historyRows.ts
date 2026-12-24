@@ -17,6 +17,8 @@ export interface HistoryRow {
   headline: string;
   /** Secondary facts for the same run. */
   detail: string;
+  /** False for targeted retry subsets so full-run compare stays separate. */
+  comparable?: boolean;
 }
 
 export interface BenchmarkHistoryLabels {
@@ -26,10 +28,11 @@ export interface BenchmarkHistoryLabels {
   bestAt: string;
   category: string;
   categories: string;
+  retrySubset?: string;
 }
 
 const DEFAULT_LABELS: BenchmarkHistoryLabels = {
-  peakAt: "peak at", streamAtOne: "/stream at ×1", startContext: "start ctx", bestAt: "best at", category: "category", categories: "categories",
+  peakAt: "peak at", streamAtOne: "/stream at ×1", startContext: "start ctx", bestAt: "best at", category: "category", categories: "categories", retrySubset: "Retry subset",
 };
 
 function aggregate(r: DecodeBenchJob["results"][number]): number {
@@ -84,22 +87,28 @@ export function prefillHistoryRow(job: PrefillBenchJob, labels: BenchmarkHistory
 export function qualityHistoryRow(job: QualityBenchJob, labels: BenchmarkHistoryLabels = DEFAULT_LABELS): HistoryRow {
   // WP1: only a named profile carries a headline overall; a partial run (also one saved before
   // profiles existed) shows its categories instead.
+  const isRetry = Boolean(job.config.retryOf || (job.config.retryItemIds?.length ?? 0) > 0);
   const profile = job.config.profile ?? qualityProfile(job.config.categories);
-  const overall = profile === "custom" ? null : job.results?.overallPct;
-  const ci = profile === "custom" ? null : job.results?.overallCi;
+  const overall = isRetry || profile === "custom" ? null : job.results?.overallPct;
+  const ci = isRetry || profile === "custom" ? null : job.results?.overallCi;
   const cats = Object.keys(job.results?.categories ?? {}).length;
   const catsText = cats ? `${cats} ${cats === 1 ? labels.category : labels.categories}` : "";
+  const sums = isRetry ? Object.values(job.results?.categories ?? {}) : [];
+  const retryPassed = sums.reduce((n, s) => n + (s?.passed ?? 0), 0);
+  const retryTotal = job.config.retryItemIds?.length ?? job.results?.itemCount ?? sums.reduce((n, s) => n + (s?.total ?? 0), 0);
+  const subsetLabel = labels.retrySubset ?? DEFAULT_LABELS.retrySubset ?? "Retry subset";
   return {
     id: job.benchId,
     startedAt: job.startedAt,
     status: job.status,
-    label: job.config.label || "—",
+    label: job.config.label || (isRetry ? subsetLabel : "—"),
     model: job.config.modelId ?? null,
     port: Number.isInteger(job.config.port) ? job.config.port : null,
-    headline: overall == null ? "—" : `${overall.toFixed(1)}%`,
+    headline: isRetry ? (retryTotal > 0 && job.status !== "running" ? `${retryPassed}/${retryTotal}` : "—") : overall == null ? "—" : `${overall.toFixed(1)}%`,
     // WP7: suite and scoring versions on the row, so runs that cannot pair are visible before a compare is refused.
-    detail: [catsText, ci ? `${ci[0].toFixed(1)}–${ci[1].toFixed(1)}` : null, `suite v${job.config.suiteVersion ?? 1} · scoring v${job.config.scoringVersion ?? 1}`]
+    detail: [isRetry ? subsetLabel : null, catsText, ci ? `${ci[0].toFixed(1)}–${ci[1].toFixed(1)}` : null, `suite v${job.config.suiteVersion ?? 1} · scoring v${job.config.scoringVersion ?? 1}`]
       .filter(Boolean)
       .join(" · "),
+    ...(isRetry ? { comparable: false } : {}),
   };
 }

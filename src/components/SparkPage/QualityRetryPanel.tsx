@@ -1,0 +1,337 @@
+import { useEffect, useId, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { getQualityBench } from "../../api/client";
+import type { QualityBenchJob, QualityItemResult } from "../../api/types";
+import { QUALITY_LABEL_MAX } from "../../shared/qualityBench.js";
+import { useQualityCategoryLabels } from "./qualityCategoryLabels";
+import { isRetryPresetItem, retryRowStatus, summarizeRetryComparison, type RetryOutcome, type RetryRowStatus } from "./qualityRetry";
+
+const sourceTitle = (job: QualityBenchJob) => [job.config.label, job.config.modelId].filter(Boolean).join(" · ") || job.benchId;
+
+function useRetryStatusLabels(): Record<RetryRowStatus, string> {
+  const { t } = useTranslation("benchmarks");
+  return {
+    pass: t("quality.retry.statusPass"),
+    wrong: t("quality.retry.statusWrong"),
+    emptyCutoff: t("quality.retry.statusEmptyCutoff"),
+    cutoff: t("quality.retry.statusCutoff"),
+    error: t("quality.retry.statusError"),
+    disputed: t("quality.retry.statusWrong"),
+  };
+}
+
+export function QualityRetryReview({
+  sourceJob,
+  rows,
+  canBound,
+  submitting,
+  onCancel,
+  onSubmit,
+}: {
+  sourceJob: QualityBenchJob;
+  rows: QualityItemResult[];
+  canBound: boolean;
+  submitting: boolean;
+  onCancel: () => void;
+  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string) => void;
+}) {
+  const { t } = useTranslation("benchmarks");
+  const qualityCategories = useQualityCategoryLabels();
+  const statusLabels = useRetryStatusLabels();
+  const policyGroup = useId();
+  const presetIds = useMemo(() => rows.filter(isRetryPresetItem).map((r) => r.id), [rows]);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(presetIds));
+  const [boundedThinking, setBoundedThinking] = useState(canBound);
+  const [label, setLabel] = useState("");
+  const validSelected = useMemo(() => rows.filter((r) => selectedIds.has(r.id)).map((r) => r.id), [rows, selectedIds]);
+  const presetActive =
+    presetIds.length > 0 && validSelected.length === presetIds.length && presetIds.every((id) => selectedIds.has(id));
+  const toggle = (id: string) =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  return (
+    <section className="q-retry" aria-label={t("quality.retry.reviewTitle")}>
+      <div className="q-retry__head">
+        <div>
+          <h3 className="bench-sheet__section-title">{t("quality.retry.reviewTitle")}</h3>
+          <p className="bench-sheet__hint">
+            {t("quality.retry.reviewSub", { source: sourceTitle(sourceJob), selected: validSelected.length, total: rows.length })}
+          </p>
+        </div>
+        <div className="qsel-bulk" role="group" aria-label={t("quality.retry.reviewTitle")}>
+          <button
+            type="button"
+            className={`qsel-bulk__btn${presetActive ? " is-active" : ""}`}
+            aria-pressed={presetActive}
+            disabled={submitting || !presetIds.length}
+            onClick={() => setSelectedIds(new Set(presetIds))}
+          >
+            {t("quality.retry.preset", { count: presetIds.length })}
+          </button>
+          <button
+            type="button"
+            className="qsel-bulk__btn"
+            disabled={submitting || validSelected.length === rows.length}
+            onClick={() => setSelectedIds(new Set(rows.map((r) => r.id)))}
+          >
+            {t("quality.retry.selectAll", { count: rows.length })}
+          </button>
+          <button
+            type="button"
+            className="qsel-bulk__btn"
+            disabled={submitting || !validSelected.length}
+            onClick={() => setSelectedIds(new Set())}
+          >
+            {t("quality.retry.clear")}
+          </button>
+        </div>
+      </div>
+      <div className="q-retry__controls">
+        <fieldset className="q-retry__policy" disabled={submitting}>
+          <legend>{t("quality.retry.policy")}</legend>
+          {canBound ? (
+            <>
+              <div className="q-retry__radios">
+                <label className="q-retry__radio">
+                  <input type="radio" name={policyGroup} checked={boundedThinking} onChange={() => setBoundedThinking(true)} />
+                  <span>{t("quality.retry.policyBounded")}</span>
+                </label>
+                <label className="q-retry__radio">
+                  <input type="radio" name={policyGroup} checked={!boundedThinking} onChange={() => setBoundedThinking(false)} />
+                  <span>{t("quality.retry.policyOriginal")}</span>
+                </label>
+              </div>
+              <p className="bench-sheet__hint">{t("quality.retry.policyBoundedHint")}</p>
+            </>
+          ) : (
+            <p className="bench-sheet__hint">{t("quality.retry.policyUnsupported")}</p>
+          )}
+        </fieldset>
+        <label className="qrun__field qrun__field--grow">
+          <span>{t("quality.runLabel")}</span>
+          <input
+            type="text"
+            value={label}
+            maxLength={QUALITY_LABEL_MAX}
+            disabled={submitting}
+            placeholder={t("quality.retry.labelPlaceholder")}
+            onChange={(e) => setLabel(e.target.value)}
+            className="bench-input bench-input--wide"
+          />
+        </label>
+      </div>
+      <div className="q-table-wrap q-retry__list">
+        <table className="q-table">
+          <thead>
+            <tr>
+              <th />
+              <th>{t("quality.id")}</th>
+              <th>{t("quality.category")}</th>
+              <th>{t("quality.retry.status")}</th>
+              <th>{t("quality.retry.detail")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const st = retryRowStatus(r);
+              return (
+                <tr key={r.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.has(r.id)}
+                      disabled={submitting}
+                      aria-label={t("quality.retry.selectRow", { id: r.id })}
+                      onChange={() => toggle(r.id)}
+                    />
+                  </td>
+                  <td className="mono">{r.id}</td>
+                  <td>{qualityCategories[r.category]}</td>
+                  <td className={`q-retry__st q-retry__st--${st}`}>{statusLabels[st]}</td>
+                  <td className="q-table__note">{r.error || r.detail || r.excerpt}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="q-retry__footer">
+        <button type="button" className="btn btn--sm btn--ghost" disabled={submitting} onClick={onCancel}>
+          {t("dialog.cancel")}
+        </button>
+        <button
+          type="button"
+          className="btn btn--sm btn--primary"
+          disabled={submitting || !validSelected.length}
+          onClick={() => onSubmit(validSelected, canBound && boundedThinking, label)}
+        >
+          {submitting ? t("quality.starting") : t("quality.retry.run", { count: validSelected.length })}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export function QualityRetryComparison({
+  sparkId,
+  job,
+  onOpenParent,
+}: {
+  sparkId: string;
+  job: QualityBenchJob;
+  onOpenParent?: (benchId: string) => void;
+}) {
+  const { t } = useTranslation("benchmarks");
+  const qualityCategories = useQualityCategoryLabels();
+  const statusLabels = useRetryStatusLabels();
+  const parentId = job.config.retryOf ?? null;
+  const [parentState, setParentState] = useState<{
+    job: QualityBenchJob | null;
+    loading: boolean;
+    missing: boolean;
+    error: string | null;
+  }>({ job: null, loading: false, missing: false, error: null });
+  useEffect(() => {
+    if (!parentId) {
+      setParentState({ job: null, loading: false, missing: false, error: null });
+      return;
+    }
+    let cancelled = false;
+    setParentState({ job: null, loading: true, missing: false, error: null });
+    void getQualityBench(sparkId, parentId)
+      .then((p) => {
+        if (!cancelled) setParentState({ job: p, loading: false, missing: false, error: null });
+      })
+      .catch((err: Error) => {
+        if (!cancelled)
+          setParentState({
+            job: null,
+            loading: false,
+            missing: err.message === "Benchmark not found",
+            error: err.message === "Benchmark not found" ? null : err.message,
+          });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sparkId, parentId, job.benchId]);
+
+  const summary = useMemo(() => summarizeRetryComparison(job, parentState.job), [job, parentState.job]);
+  const outcomeLabels: Record<RetryOutcome, string> = {
+    recovered: t("quality.retry.recovered"),
+    stillMissed: t("quality.retry.stillMissed"),
+    cutoff: t("quality.retry.statusCutoff"),
+    error: t("quality.retry.statusError"),
+  };
+
+  return (
+    <div className="q-retry q-retry--result">
+      <div className="q-retry__head">
+        <div className="q-retry__badges">
+          <span className="q-ref-badge">
+            {t("quality.retry.subsetBadge", { count: job.config.retryItemIds?.length ?? summary.total })}
+          </span>
+          <span className="q-note-tag">
+            {job.config.boundedThinking ? t("quality.boundedThinking") : t("quality.retry.policyOriginal")}
+          </span>
+        </div>
+        {parentId && parentState.job && onOpenParent ? (
+          <button type="button" className="btn btn--sm btn--ghost" onClick={() => onOpenParent(parentId)}>
+            {t("quality.retry.openParent")}
+          </button>
+        ) : null}
+      </div>
+      <p className="bench-sheet__hint">{t("quality.retry.subsetNotice")}</p>
+      {parentState.error && <p className="bench-sheet__error">{parentState.error}</p>}
+      {parentId && (
+        <p className="bench-sheet__hint">
+          {parentState.loading
+            ? t("quality.retry.parentLoading")
+            : parentState.missing
+              ? t("quality.retry.parentMissing")
+              : t("quality.retry.fromParent", { parent: parentState.job ? sourceTitle(parentState.job) : parentId })}
+        </p>
+      )}
+      <div className="q-fid__stats">
+        <div className="q-fid__stat">
+          <span className="eyebrow">{t("quality.retry.recovered")}</span>
+          <b className={summary.recovered > 0 ? "is-up" : ""}>
+            {summary.recovered}/{summary.total}
+          </b>
+        </div>
+        <div className="q-fid__stat">
+          <span className="eyebrow">{t("quality.retry.stillMissed")}</span>
+          <b className={summary.stillMissed > 0 ? "is-down" : ""}>{summary.stillMissed}</b>
+        </div>
+        <div className="q-fid__stat">
+          <span className="eyebrow">{t("quality.retry.cutoffs")}</span>
+          <b>{summary.cutoffs}</b>
+        </div>
+        <div className="q-fid__stat">
+          <span className="eyebrow">{t("quality.retry.errors")}</span>
+          <b className={summary.errors > 0 ? "is-down" : ""}>{summary.errors}</b>
+        </div>
+      </div>
+      {summary.byCategory.length > 0 && (
+        <table className="q-cat-table">
+          <thead>
+            <tr>
+              <th>{t("quality.category")}</th>
+              <th className="is-num">{t("quality.retry.retried")}</th>
+              <th className="is-num">{t("quality.retry.recovered")}</th>
+              <th className="is-num">{t("quality.retry.stillMissed")}</th>
+              <th className="is-num">{t("quality.retry.cutoffs")}</th>
+              <th className="is-num">{t("quality.retry.errors")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {summary.byCategory.map((c) => (
+              <tr key={c.category}>
+                <td className="q-cat-table__name">{qualityCategories[c.category]}</td>
+                <td className="is-num">{c.total}</td>
+                <td className="is-num is-strong">{c.recovered}</td>
+                <td className="is-num">{c.stillMissed}</td>
+                <td className="is-num">{c.cutoffs}</td>
+                <td className="is-num">{c.errors}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {summary.rows.length > 0 && (
+        <div className="q-table-wrap q-retry__list">
+          <table className="q-table">
+            <thead>
+              <tr>
+                <th>{t("quality.id")}</th>
+                <th>{t("quality.category")}</th>
+                <th>{t("quality.retry.parentCol")}</th>
+                <th>{t("quality.retry.retryCol")}</th>
+                <th>{t("quality.retry.outcome")}</th>
+                <th>{t("quality.retry.detail")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {summary.rows.map((r) => (
+                <tr key={r.id}>
+                  <td className="mono">{r.id}</td>
+                  <td>{qualityCategories[r.category]}</td>
+                  <td className="q-muted">{r.before ? statusLabels[r.before] : "—"}</td>
+                  <td className={`q-retry__st q-retry__st--${r.after}`}>{statusLabels[r.after]}</td>
+                  <td className={r.outcome === "recovered" ? "is-ok" : "is-no"}>{outcomeLabels[r.outcome]}</td>
+                  <td className="q-table__note">
+                    {r.detail ?? ""}
+                    {r.answerFallback ? ` · ${t("quality.usedReserve", { n: r.answerReserve })}` : ""}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}

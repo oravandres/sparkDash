@@ -6,6 +6,7 @@ import { qualityFamilyKey } from "../../../shared/qualityBench.js";
 import { BenchCopyButton } from "../../SparkPage/BenchCopyButton";
 import { buildQualityShareCard } from "../../SparkPage/benchShareCard";
 import { QualityRunComparison, qualityComparisonText } from "../../SparkPage/QualityBenchDialog";
+import { isRetryJob } from "../../SparkPage/qualityRetry";
 import { useShareCardLabels } from "../tooleval/shareCardLabels";
 import { PageCard, PageEmpty } from "./pageParts";
 
@@ -71,7 +72,7 @@ export function QualityComparePage() {
   const refresh = useCallback(() => {
     void listQualityBenchFleet()
       .then((data) => {
-        setRuns((data.runs ?? []).filter((r) => (r.results?.itemCount ?? 0) > 0 && r.status !== "running"));
+        setRuns((data.runs ?? []).filter((r) => !isRetryJob(r) && (r.results?.itemCount ?? 0) > 0 && r.status !== "running"));
         setReferences(data.references ?? {});
         setError(null);
       })

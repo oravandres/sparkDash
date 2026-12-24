@@ -50,7 +50,7 @@
   "history": {
     "date": "日期", "model": "模型", "result": "结果", "actions": "操作",
     "open": "打开", "view": "查看", "comparing": "正在比较", "compare": "比较",
-    "delete": "删除", "deleteTitle": "从历史记录中移除此运行", "peakAt": "峰值位于", "streamAtOne": "/流，位于 ×1", "startContext": "起始上下文", "bestAt": "最佳位于", "category": "个类别", "categories": "个类别"
+    "delete": "删除", "deleteTitle": "从历史记录中移除此运行", "peakAt": "峰值位于", "streamAtOne": "/流，位于 ×1", "startContext": "起始上下文", "bestAt": "最佳位于", "category": "个类别", "categories": "个类别", "retrySubset": "重试子集"
   },
   "dialog": {
     "model": "模型", "running": "运行中", "completedLevels": "已完成级别", "load": "负载", "aggregate": "聚合", "stream": "单流",
@@ -184,6 +184,7 @@
     "show": "显示", "historyScope": "历史范围", "allPorts": "所有端口", "label": "标签", "run": "运行质量基准测试", "category":"类别", "score":"得分", "notes":"备注", "overall":"总分", "thisRun":"本次运行", "otherRun":"另一运行", "sameScore":"得分相同", "vsOther":"与另一运行比较", "meanScores":"{{categories}} 个类别的平均得分 · {{items}} 项", "scoreByCategory":"按类别得分", "runA":"运行 A", "runB":"运行 B", "items":"项", "disagreements":"两次运行结果不同的项目", "of":"共", "aOnly":"仅 A {{count}}", "bOnly":"仅 B {{count}}", "sameItems":"两次运行通过和失败的项目完全相同。", "item":"项目", "runADetail":"运行 A 详情", "perItem":"逐项结果（{{count}}）", "id":"编号", "ok":"结果", "reply":"回复", "cancelRun":"取消运行", "selectCategories":"选择类别", "suiteHint":"固定随机种子套件，温度为 0；每次运行的项目相同，因此可逐项配对比较。", "thinkingOn":"开启思考", "howTitle":"{{category}}：工作原理", "measures":"测试内容", "sends":"发送内容", "scored":"评分方式", "settings":"设置和成本", "example":"示例（实际提示词的形式）", "aboutRequests":"约 {{count}} 个请求", "skippedLong":"跳过超出模型上下文的长尺寸：{{sizes}}", "legend":"得分 — 通过的项目。p — 仅一方答对的项目采用精确 McNemar 检验；p ≥ 0.05 表示差异处于噪声范围。请求错误或超时的项目、在作答前被 max_tokens 截断的回复，以及参考答案存疑的项目均不计分，也不参与比较。* — 受预算限制：部分回复被截断，得分仅覆盖完整作答的项目。", "budgetLimited":"受预算限制", "budgetLimitedTitle":"部分回复在作答前达到 max_tokens — 此得分仅覆盖完整作答的回复，并非该预算下的干净测量", "errorTitle":"请求错误 — 不计分", "truncatedTitle":"在作答前被 max_tokens 截断 — 不计分", "disputedTitle":"参考答案存疑 — 仅展示，不计分", "fullReply":"完整回复", "emptyBody":"选择要评分的类别，为运行添加标签（例如量化或 KV 缓存格式）后运行。套件固定且有随机种子，因此任意两次运行都可逐项比较。", "port":"端口 {{port}}", "deleteTitle":"从历史记录中删除此运行，保留其他运行", "deleteRun":"删除运行",
     "boundedThinking":"限额思考",
     "boundedHint":"实验功能。在问答、字符、指令和 MMLU 中启用思考。这些类别以及 MATH 和 MMLU-Pro 会预留部分输出额度，思考用尽额度却没有作答时直接回答一次。",
+    "boundedOptInHint":"默认关闭以保持常规运行可比性。在 ds41-fast 上开启后，将在问答、分词器、指令遵循和 MMLU 中启用限额思考，并在 MMLU-Pro 与 MATH-500 出现无答案截断时预留直接作答额度。",
     "usedReserve":"已使用直接回答的预留额度（{{n}} 个词元）",
     "estimatedTokens":"估算输出 · {{n}} 个词元",
     "missingFinish":"未记录最终答案或结束原因。词元用量可能为估值。",
@@ -199,6 +200,13 @@
       "spread":"答案将全球传播称为地方性流行。",
       "genome":"答案与分节段双链 RNA 基因组不符。",
       "rootPairs":"题目询问正根的单个数量，但选项给出的是未作说明的数对。"
+    },
+    "retry":{
+      "button":"重试失败项", "buttonTitle":"检查并重试本次已完成运行中可重试的失败或截断项目", "reviewTitle":"重试失败项", "reviewSub":"源自 {{source}} · 已选 {{selected}} / {{total}} 个可重试项", "preset":"分词器错误 + 无答案截断（{{count}}）", "selectAll":"全选（{{count}}）", "clear":"清空",
+      "policy":"思考策略", "policyBounded":"限额思考（推荐）", "policyOriginal":"原始设置 / 关闭", "policyBoundedHint":"在分词器、问答、指令遵循和 MMLU 中启用限额思考，并在 MMLU-Pro 与 MATH-500 无答案截断时启用直接作答预留。", "policyUnsupported":"限额思考需要 ds41-fast 且上下文不少于 64k；本次重试将使用原始设置。",
+      "labelPlaceholder":"例如 retry bounded", "run":"运行重试（{{count}}）", "status":"状态", "selectRow":"选择 {{id}}", "statusWrong":"答错", "statusEmptyCutoff":"无答案截断", "statusCutoff":"截断", "statusError":"请求错误", "statusPass":"通过",
+      "subsetBadge":"重试子集 · {{count}} 项", "subsetNotice":"定向重试子集——与完整套件得分、参考基线和完整运行比较分开显示。父运行保持完整不变。", "fromParent":"父运行：{{parent}}", "openParent":"打开父运行", "parentLoading":"正在加载父运行…", "parentMissing":"父运行已不在历史记录中；仅显示重试子集结果。",
+      "recovered":"已恢复", "stillMissed":"仍未通过", "cutoffs":"截断", "errors":"请求错误", "retried":"重试数", "parentCol":"父运行", "retryCol":"重试", "outcome":"变化", "detail":"详情"
     },
     "noiseFloor":"噪声基线", "noiseFloorTitle":"以相同设置再次运行每个类别；若为批量运行，再以并发 1 运行两次，从而在得分旁测量运行间噪声和批处理噪声（请求量为 2–4 倍）",
     "noiseHead":"噪声基线", "noiseHint":"额外轮次与主轮次逐项配对。翻转 — 判定结果改变；相同 — 回复逐字节相同。",

@@ -138,7 +138,7 @@ export function HistoryTable({
                 >
                   {r.id === activeId ? t("history.open") : t("history.view")}
                 </button>
-                {onCompare && r.id !== activeId ? (
+                {onCompare && r.id !== activeId && r.comparable !== false ? (
                   <button
                     type="button"
                     className="btn btn--sm btn--ghost"

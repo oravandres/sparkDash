@@ -512,7 +512,7 @@ export function buildQualityShareCard(
       tone: s.pct == null ? "bad" : delta != null && delta < 0 ? "warn" : "ok",
     });
   }
-  const overall = job.results?.overallPct;
+  const overall = job.config?.retryOf || job.config?.retryItemIds?.length ? null : job.results?.overallPct;
   const tiles: ShareCardTile[] = rows.map((r, i) => {
     const cat = QUALITY_CATEGORIES.filter((c) => job.results?.categories?.[c])[i];
     const s = job.results?.categories?.[cat];
