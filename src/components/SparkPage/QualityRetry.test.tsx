@@ -72,8 +72,8 @@ describe("Quality retry workflow", () => {
     vi.mocked(startQualityBench).mockImplementation(() => new Promise((r) => { resolveStart = r; }));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DeepSeek-V4.1-Flash-1214" contextLength={1048576} engine="ds41-fast" />);
     await flush();
-    expect(([...container.querySelectorAll("label.qrun__check")].find((l) => l.textContent?.includes("Bounded thinking"))?.querySelector("input") as HTMLInputElement).checked).toBe(false);
-    expect(container.querySelector(".qrun__note")?.textContent).toContain("Off by default to keep normal runs comparable");
+    expect([...container.querySelectorAll('.qrun__profile input[type="radio"]')].map((r) => (r as HTMLInputElement).checked)).toEqual([true, false]);
+    expect(container.querySelector(".qrun__note")?.textContent).toContain("Recommended on ds41-fast");
     expect(container.textContent).toContain("single count of positive roots");
     await act(async () => btn(container, "Retry failed items").click());
     const panel = container.querySelector(".q-retry") as HTMLElement;

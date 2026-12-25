@@ -3,6 +3,18 @@ import { formatContextSize } from "../../../shared/prefillBench.js";
 import { qualityProfile } from "../../../shared/qualityBench.js";
 import { decodeBenchSamplingLabel } from "../../SparkPage/decodeSampling";
 
+export type QualityThinkingProfile = "bounded" | "standard" | "fidelity-only";
+
+/** Classify a run's thinking profile; legacy runs without `boundedThinking` read as "standard", Fidelity-only carries no thinking claim. */
+export function qualityThinkingProfile(
+  job: { config?: { boundedThinking?: boolean; categories?: readonly string[] } | null; results?: { categories?: Record<string, unknown> } | null } | null | undefined
+): QualityThinkingProfile {
+  const cfg = job?.config;
+  const cats = Array.isArray(cfg?.categories) && cfg.categories.length ? cfg.categories : job?.results?.categories ? Object.keys(job.results.categories) : [];
+  if (cats.length > 0 && cats.every((c) => c === "fidelity")) return "fidelity-only";
+  return cfg?.boundedThinking === true ? "bounded" : "standard";
+}
+
 /** One line of a bench page's run-history table. */
 export interface HistoryRow {
   id: string;
@@ -10,6 +22,9 @@ export interface HistoryRow {
   status: "running" | "completed" | "failed" | "cancelled";
   /** Run label (quality) or the bench's own shape, e.g. "×1, 2, 4". */
   label: string;
+  /** Optional profile/mode pill rendered beside the label. */
+  badge?: string;
+  badgeTone?: "acc" | "info";
   model: string | null;
   /** Endpoint port the run used, when the history spans several (quality). */
   port?: number | null;
@@ -29,10 +44,14 @@ export interface BenchmarkHistoryLabels {
   category: string;
   categories: string;
   retrySubset?: string;
+  profileBounded?: string;
+  profileStandard?: string;
+  profileFidelityOnly?: string;
 }
 
 const DEFAULT_LABELS: BenchmarkHistoryLabels = {
   peakAt: "peak at", streamAtOne: "/stream at ×1", startContext: "start ctx", bestAt: "best at", category: "category", categories: "categories", retrySubset: "Retry subset",
+  profileBounded: "Bounded thinking", profileStandard: "Standard", profileFidelityOnly: "Fidelity only",
 };
 
 function aggregate(r: DecodeBenchJob["results"][number]): number {
@@ -97,11 +116,21 @@ export function qualityHistoryRow(job: QualityBenchJob, labels: BenchmarkHistory
   const retryPassed = sums.reduce((n, s) => n + (s?.passed ?? 0), 0);
   const retryTotal = job.config.retryItemIds?.length ?? job.results?.itemCount ?? sums.reduce((n, s) => n + (s?.total ?? 0), 0);
   const subsetLabel = labels.retrySubset ?? DEFAULT_LABELS.retrySubset ?? "Retry subset";
+  const thinkingProfile = qualityThinkingProfile(job);
+  const badge =
+    thinkingProfile === "bounded"
+      ? (labels.profileBounded ?? DEFAULT_LABELS.profileBounded)
+      : thinkingProfile === "fidelity-only"
+        ? (labels.profileFidelityOnly ?? DEFAULT_LABELS.profileFidelityOnly)
+        : (labels.profileStandard ?? DEFAULT_LABELS.profileStandard);
+  const badgeTone = thinkingProfile === "bounded" ? "acc" : thinkingProfile === "fidelity-only" ? "info" : undefined;
   return {
     id: job.benchId,
     startedAt: job.startedAt,
     status: job.status,
     label: job.config.label || (isRetry ? subsetLabel : "—"),
+    badge,
+    badgeTone,
     model: job.config.modelId ?? null,
     port: Number.isInteger(job.config.port) ? job.config.port : null,
     headline: isRetry ? (retryTotal > 0 && job.status !== "running" ? `${retryPassed}/${retryTotal}` : "—") : overall == null ? "—" : `${overall.toFixed(1)}%`,

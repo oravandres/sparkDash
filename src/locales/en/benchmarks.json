@@ -50,7 +50,8 @@
   "history": {
     "date": "Date", "model": "Model", "result": "Result", "actions": "Actions",
     "open": "Open", "view": "View", "comparing": "Comparing", "compare": "Compare",
-    "delete": "Delete", "deleteTitle": "Remove this run from the history", "peakAt": "peak at", "streamAtOne": "/stream at ×1", "startContext": "start ctx", "bestAt": "best at", "category": "category", "categories": "categories", "retrySubset": "Retry subset"
+    "delete": "Delete", "deleteTitle": "Remove this run from the history", "peakAt": "peak at", "streamAtOne": "/stream at ×1", "startContext": "start ctx", "bestAt": "best at", "category": "category", "categories": "categories", "retrySubset": "Retry subset",
+    "profileBounded": "Bounded thinking", "profileStandard": "Standard", "profileFidelityOnly": "Fidelity only"
   },
   "dialog": {
     "model": "Model", "running": "Running", "completedLevels": "Completed levels", "load": "Load", "aggregate": "Aggregate", "stream": "Stream",
@@ -175,6 +176,7 @@
       "positionsAligned": "positions aligned",
       "exactMode": "exact mode",
       "concurrency": "concurrency",
+      "thinkingProfile": "thinking profile",
       "suiteScoring": "suite / scoring",
       "longTokens": "measured long prompt tokens"
     },
@@ -183,6 +185,16 @@
     "runLabel": "Run label", "runLabelPlaceholder": "e.g. fp4 KV", "progressAria": "Quality benchmark progress", "compareWith": "Compare with", "pickRun": "— pick a previous run —", "noSharedItems": "No shared items between these runs.",
     "show": "Show", "historyScope": "History scope", "allPorts": "All ports", "label": "Label", "run": "Run quality bench", "category":"Category", "score":"Score", "notes":"Notes", "overall":"Overall", "thisRun":"this run", "otherRun":"other run", "sameScore":"Same score", "vsOther":"vs other run", "meanScores":"Mean of {{categories}} category scores · {{items}} items", "scoreByCategory":"Score by category", "runA":"Run A", "runB":"Run B", "items":"items", "disagreements":"Items where the runs disagree", "of":"of", "aOnly":"A only {{count}}", "bOnly":"B only {{count}}", "sameItems":"Both runs passed and failed the same items.", "item":"Item", "runADetail":"Run A detail", "perItem":"Per-item results ({{count}})", "id":"Id", "ok":"Ok", "reply":"Reply", "cancelRun":"Cancel run", "selectCategories":"Select categories", "suiteHint":"Fixed, seeded suite at temperature 0 — the same items every run, so runs pair item by item.", "thinkingOn":"thinking on", "howTitle":"{{category}}: how it works", "measures":"What it measures", "sends":"What it sends", "scored":"How it is scored", "settings":"Settings and cost", "example":"Example (the shape of the real prompts)", "aboutRequests":"about {{count}} requests", "skippedLong":"Skipped long sizes above the model context: {{sizes}}", "legend":"Score — items passed. p — exact McNemar test on items only one run got right; p ≥ 0.05 means the difference is within noise. Items with a request error or timeout, replies cut off by max_tokens before an answer, and items with a disputed reference answer are not scored and are left out of the comparison. * — budget-limited: some replies were cut off, so the score covers only the ones that finished.", "budgetLimited":"budget-limited", "budgetLimitedTitle":"Some replies hit max_tokens before answering — this score covers only the replies that finished, so it is not a clean measurement under this budget", "errorTitle":"Request error — not scored", "truncatedTitle":"Cut off by max_tokens before an answer — not scored", "disputedTitle":"Disputed reference answer — reported, not scored", "fullReply":"Full reply", "emptyBody":"Pick the categories to score, give the run a label (for example the quantisation or KV-cache format) and run. The suite is fixed and seeded, so any two runs can be compared item by item.", "port":"Port {{port}}", "deleteTitle":"Delete this run from the history, keeping the other runs", "deleteRun":"Delete run",
     "boundedThinking":"Bounded thinking",
+    "thinkingProfile":"Thinking profile",
+    "profileBounded":"Bounded thinking",
+    "profileBoundedRecommended":"Bounded thinking (recommended)",
+    "profileStandard":"Standard",
+    "profileFidelityOnly":"Fidelity only",
+    "profileFidelityOnlyDetail":"Not applicable (prompt log-probabilities only)",
+    "profileFidelityOnlyHint":"Fidelity scores prompt logprobs only, with no generation or thinking.",
+    "boundedSelectedHint":"Recommended on ds41-fast (≥ 64k context): enables bounded thinking for QA, Tokenizer, Instruction following and MMLU, and reserves a direct answer after answerless cutoffs in MMLU-Pro and MATH-500. Not directly comparable with Standard runs.",
+    "standardSelectedHint":"Standard suite thinking policy (thinking off for QA, Tokenizer, Instruction following and MMLU, with no direct-answer reserve). Comparable with historical Standard runs.",
+    "standardOnlyHint":"Standard suite thinking policy. Bounded thinking requires a local ds41-fast target with at least 64k context.",
     "boundedHint":"Experimental. Enable thinking for QA, character tasks, instructions and MMLU. For those categories, MATH and MMLU-Pro, reserve part of the output limit for one direct answer if thinking exhausts its share without answering.",
     "boundedOptInHint":"Off by default to keep normal runs comparable. Opt in on ds41-fast to enable bounded thinking for QA, Tokenizer, Instruction following and MMLU, and reserve a direct answer after answerless cutoffs in MMLU-Pro and MATH-500.",
     "usedReserve":"Used the direct answer reserve ({{n}} tokens)",
@@ -213,10 +225,12 @@
     "noisePassRepeat":"Repeat at concurrency {{concurrency}}", "noisePassSerial":"Serial pass (concurrency 1)", "noisePass":"Pass", "noiseFlipped":"Flipped", "noiseIdentical":"Identical replies",
     "noiseSummary":"Run-to-run noise {{repeat}} · batch effect {{batch}}", "noiseRepeatOnly":"Run-to-run noise {{repeat}}",
     "engine":"Engine", "engineUnknown":"engine record unavailable", "fidelityYes":"prompt logprobs: yes, K ≤ {{cap}}", "fidelityYesActualOnly":"prompt logprobs: actual tokens only (K = 0)", "fidelityNo":"prompt logprobs: no — {{reason}}",
+    "fidelityTimedOut":"prompt logprobs: timed out ({{reason}})", "fidelityBusy":"prompt logprobs: busy ({{reason}})", "fidelityUnavailable":"prompt logprobs: unavailable ({{reason}})",
+    "fidelityTimeoutReason":"probe timed out", "fidelityBusyReason":"engine stayed busy", "fidelityUnavailableReason":"probe unavailable",
     "engineDetails":"Engine record", "reasoningTok":"{{count}} reasoning tok", "reasoningTail":"Reasoning (tail)", "longMeasured":"Measured prompt tokens: {{list}}",
     "coverage":"Coverage", "coverageTitle":"Scored ÷ total — the share of the category the score rests on. Budgeted — passed ÷ everything that ran, where a cut-off reply counts as not passed", "budgeted":"budgeted", "ci":"95% CI",
     "fidelityHead":"Fidelity", "fidelityNll":"NLL / token", "fidelityPpl":"Perplexity", "fidelityBpb":"Bits / byte", "fidelityTokens":"{{count}} tokens in {{docs}} documents · top-{{k}}", "fidelityTokensActualOnly":"{{count}} tokens in {{docs}} documents · actual tokens only (no top-K)", "fidelityUnavailableTopK":"unavailable (no top-K)", "fidelityActualOnlyHint":"This engine scored observed prompt tokens only (K = 0, no top-K alternatives). NLL, perplexity, bits per byte and paired ΔNLL are exact. Top-K comparison metrics (and top-1 when ranks are omitted) are unavailable.",
-    "fidelityUnsupported":"Fidelity was skipped: {{reason}}", "fidelityDoc":"Document", "fidelityDNll":"ΔNLL vs reference", "fidelityAgree":"Top-1 agreement", "fidelityTail":"Tail loss", "fidelityDiv":"Truncated divergence (diagnostic)",
+    "fidelityUnsupported":"Fidelity was skipped: {{reason}}", "fidelitySkippedTimeout":"Fidelity skipped after probe timeout: {{reason}}", "fidelitySkippedBusy":"Fidelity skipped while engine was busy: {{reason}}", "fidelitySkippedUnavailable":"Fidelity skipped because probe was unavailable: {{reason}}", "fidelityDoc":"Document", "fidelityDNll":"ΔNLL vs reference", "fidelityAgree":"Top-1 agreement", "fidelityTail":"Tail loss", "fidelityDiv":"Truncated divergence (diagnostic)",
     "fidelityCompareHint":"ΔNLL = this run − other run per token, positive means this run is worse; 95% interval over documents. Tail loss — how often the other run's most likely token is outside this run's top-K. The divergence is over the shared top-K with an \"other\" bucket: a coarse diagnostic, not a KL.",
     "fidelityCompareActualOnlyHint":"ΔNLL = this run − other run per token, positive means this run is worse, with a 95% interval over documents. Top-1 agreement, tail loss and truncated divergence are unavailable because at least one run scored observed prompt tokens only (K = 0, no top-K alternatives).",
     "fidelityMismatch":"{{count}} document(s) tokenised differently and were not paired", "fidelityNoCompare":"Fidelity comparison unavailable: {{reason}}", "fidelityLoading":"Comparing token by token…",

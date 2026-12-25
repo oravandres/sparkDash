@@ -439,6 +439,16 @@ test("WP2: an observed-only (prompt_logprobs=0) engine runs Fidelity with k=0, o
   const seenK = [];
   const srv = await server(
     (req, res, body) => {
+      if (req.url === "/metrics") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ds41_active_slots 0\nds41_queue_depth 0\nvllm:num_requests_running 0\nvllm:num_requests_waiting 0\n");
+        return;
+      }
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"status":"ok"}');
+        return;
+      }
       if (req.url === "/tokenize") {
         const n = Math.max(2, Math.min(40, Math.floor(body.prompt.length / 500)));
         const tokens = Array.from({ length: n }, (_, i) => 1000 + i);
@@ -871,6 +881,99 @@ test("bounded thinking reserves a direct answer only on an empty length cutoff",
     assert.equal(row.promptTokens, 160);
     assert.equal((await run()).ok, false);
     assert.equal(calls.length, 3);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("ds41-fast quality runs: non-Fidelity skips probes, Fidelity waits for idle and distinguishes busy/timeout from unsupported", async () => {
+  const fastIdle = { waitMs: 50, pollMs: 10, retryDelayMs: 10, retryWaitMs: 50, requestTimeoutMs: 50, probeTimeoutMs: 50 };
+  const sseOk = (res) => { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'); };
+  const makeMgr = () => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "quality-ds41-")); const mgr = new QualityBenchManager(path.join(dir, "h.json"), path.join(dir, "a.json"), path.join(dir, "fid")); mgr.setDs41IdleOptions(fastIdle); return mgr; };
+
+  let mode = "idle", metricsHits = 0, compHits = 0, k0TimeoutHits = 0, drainPolls = 0, probeAtPoll = 0;
+  const srv = await server(
+    (req, res, body) => {
+      if (req.url === "/metrics") {
+        metricsHits += 1;
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        if (mode === "busy") return res.end("vllm:num_requests_running 2\nvllm:num_requests_waiting 1\n");
+        if (mode === "drain") return res.end(++drainPolls < 3 ? "vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n" : "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n");
+        return res.end("vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n");
+      }
+      if (req.url === "/health") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end('{"status":"ok"}'); }
+      if (req.url === "/tokenize") {
+        const n = Math.max(2, Math.min(20, Math.floor(body.prompt.length / 500)));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ tokens: Array.from({ length: n }, (_, i) => 1000 + i) }));
+      }
+      sseOk(res);
+    },
+    {
+      completions: (_req, res, body) => {
+        compHits += 1;
+        if (mode === "drain" && !probeAtPoll) probeAtPoll = drainPolls;
+        if (body.prompt_logprobs !== 0) { res.writeHead(400, { "Content-Type": "application/json" }); return res.end('{"error":{"message":"Only prompt_logprobs=0"}}'); }
+        if (mode === "timeout") { k0TimeoutHits += 1; return; }
+        const n = Math.max(2, Math.min(20, Math.floor(body.prompt.length / 500)));
+        const rows = [null, ...Array.from({ length: n - 1 }, (_, i) => ({ [String(1001 + i)]: { logprob: -1 } }))];
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ text: "a", prompt_logprobs: rows }], usage: { prompt_tokens: n } }));
+      },
+    }
+  );
+  try {
+    const mgr = makeMgr();
+    const runDs41 = async (opts) => {
+      const j = mgr.start(startOpts(srv.port, { backend: "ds41-fast", ...opts }));
+      await until(() => !mgr.activeBySpark.has("s1"), 20000);
+      return mgr.getJob(j.benchId);
+    };
+    // 1. Non-Fidelity ds41-fast run skips /metrics and /v1/completions and preserves standard config semantics.
+    const nonFidDone = await runDs41({ contextLength: 1048576, categories: ["follow"] });
+    assert.deepEqual([nonFidDone.status, metricsHits, compHits, nonFidDone.engine.capabilities, nonFidDone.config.boundedThinking], ["completed", 0, 0, null, undefined]);
+
+    // 2. Mixed run on busy ds41-fast continues remaining categories and marks fidelitySkipped=busy (NOT fidelityUnsupported).
+    mode = "busy";
+    const mixedDone = await runDs41({ categories: ["follow", "fidelity"] });
+    assert.deepEqual([mixedDone.status, mixedDone.results.items.length, mixedDone.results.fidelityUnsupported, mixedDone.results.fidelitySkipped?.status, compHits], ["completed", 40, undefined, "busy", 0]);
+    assert.equal(mgr.getHistorySummaries("s1")[0].results.fidelitySkipped?.status, "busy");
+
+    // 3. Fidelity-only run on busy ds41-fast fails with busy message (not unsupported).
+    const busyDone = await runDs41({ categories: ["fidelity"] });
+    assert.equal(busyDone.status, "failed");
+    assert.match(busyDone.error, /busy/i);
+    assert.doesNotMatch(busyDone.error, /unsupported/i);
+    assert.deepEqual([busyDone.results.fidelityUnsupported, busyDone.results.fidelitySkipped?.status], [undefined, "busy"]);
+
+    // 4. Cancellation during idle wait finishes cancelled without skip/unsupported markers.
+    mgr.setDs41IdleOptions({ ...fastIdle, waitMs: 5_000, pollMs: 1_000 });
+    const toCancel = mgr.start(startOpts(srv.port, { backend: "ds41-fast", categories: ["fidelity"] }));
+    await until(() => /waiting for ds41-fast/i.test(mgr.getActive("s1")?.progress?.message || ""), 3000);
+    mgr.cancel("s1", toCancel.benchId);
+    await until(() => !mgr.activeBySpark.has("s1"), 3000);
+    const cancelled = mgr.getJob(toCancel.benchId);
+    assert.deepEqual([cancelled.status, cancelled.results.fidelityUnsupported, cancelled.results.fidelitySkipped], ["cancelled", undefined, undefined]);
+
+    // 5. Probe timeout retries once and fails with timeout (not unsupported).
+    mgr.setDs41IdleOptions(fastIdle);
+    mode = "timeout";
+    const toDone = await runDs41({ categories: ["fidelity"] });
+    assert.deepEqual([toDone.status, k0TimeoutHits, toDone.results.fidelityUnsupported, toDone.results.fidelitySkipped?.status], ["failed", 2, undefined, "timeout"]);
+    assert.match(toDone.error, /timed out/i);
+    assert.doesNotMatch(toDone.error, /unsupported/i);
+
+    // 6. Busy -> idle drain waits for poll 3 then probes and scores all 9 Fidelity docs.
+    mode = "drain";
+    const drainDone = await runDs41({ categories: ["fidelity"] });
+    assert.deepEqual([drainDone.status, drainDone.results.items.length, drainDone.results.fidelitySkipped, drainDone.results.fidelityUnsupported], ["completed", 9, undefined, undefined]);
+    assert.ok(probeAtPoll >= 3);
+
+    // 7. Probe throwing leaves capabilities=null + engine.error -> classified as unavailable (not unsupported).
+    mgr.setDs41IdleOptions({ ...fastIdle, now: () => { throw new Error("probe boom"); } });
+    const errDone = await runDs41({ categories: ["fidelity"] });
+    assert.deepEqual([errDone.status, errDone.engine?.capabilities, errDone.results.fidelityUnsupported, errDone.results.fidelitySkipped?.status], ["failed", null, undefined, "unavailable"]);
+    assert.match(errDone.results.fidelitySkipped?.reason || "", /probe boom/);
   } finally {
     await srv.close();
   }

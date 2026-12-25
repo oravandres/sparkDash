@@ -81,4 +81,34 @@ describe("QualityComparePage", () => {
     expect(JSON.parse(localStorage.getItem("sparkdash.quality.compare") ?? "{}")).toEqual({ a: { sparkId: "rtx", benchId: "r1" }, b: { sparkId: "spark3", benchId: "s1" } });
     await act(async () => root.unmount());
   });
+
+  it("shows thinking profile in compare pickers and comparison header, including legacy Standard vs Bounded thinking and Fidelity-only", async () => {
+    const bounded = run("b1", "rtx", "RTX 6k", "ds41 bounded", "DeepSeek-V4.1-Flash", Array.from({ length: 10 }, () => true));
+    bounded.config.boundedThinking = true;
+    const legacyStd = run("s2", "spark3", "Spark 1", "ds41 legacy", "DeepSeek-V4.1-Flash", Array.from({ length: 10 }, () => true));
+    const fidOnly = run("f1", "spark3", "Spark 1", "fid check", "DeepSeek-V4.1-Flash", [true]);
+    fidOnly.config.categories = ["fidelity"];
+    fidOnly.config.profile = "fidelity";
+    fidOnly.results.categories = { fidelity: { passed: 1, total: 1, scored: 1, pct: null, errors: 0, meanCompletionTokens: 0, hitMaxTokens: 0 } };
+    vi.mocked(listQualityBenchFleet).mockResolvedValue({ runs: [summary(bounded), summary(legacyStd), summary(fidOnly)], references: {} });
+    vi.mocked(getQualityBench).mockImplementation(async (_s: string, id: string) => (id === "b1" ? bounded : id === "s2" ? legacyStd : fidOnly));
+    const { root } = render(<QualityComparePage />);
+    await flush();
+    const selects = document.querySelectorAll("select");
+    const optTexts = [...selects[0].options].map((o) => o.textContent ?? "");
+    expect(optTexts.some((t) => t.includes("ds41 bounded") && t.includes("Bounded thinking"))).toBe(true);
+    expect(optTexts.some((t) => t.includes("ds41 legacy") && t.includes("Standard"))).toBe(true);
+    const fidOpt = optTexts.find((t) => t.includes("fid check")) ?? "";
+    expect(fidOpt).toContain("Fidelity only");
+    expect(fidOpt).not.toMatch(/Bounded thinking|Standard/);
+    await act(async () => {
+      selects[0].value = "rtx\u0000b1"; selects[0].dispatchEvent(new Event("change", { bubbles: true }));
+      selects[1].value = "spark3\u0000s2"; selects[1].dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush(); await flush();
+    expect(document.body.textContent).toContain("different thinking policies");
+    expect(document.body.textContent).toContain("Bounded thinking");
+    expect(document.body.textContent).toContain("Standard");
+    await act(async () => root.unmount());
+  });
 });

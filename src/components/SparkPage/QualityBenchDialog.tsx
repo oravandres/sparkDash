@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -24,6 +24,7 @@ import type {
   QualityCategory,
   QualityCategorySummary,
   QualityFidelityCompare,
+  QualityFidelitySkip,
   QualityReference,
 } from "../../api/types";
 import { useModalPresence } from "../../hooks/useModalPresence";
@@ -78,7 +79,7 @@ import { QUALITY_CATEGORY_INFO } from "./qualityCategoryInfo";
 import { QualityRetryComparison, QualityRetryReview } from "./QualityRetryPanel";
 import { buildRetryRequest, canBoundRetryTarget, isRetryJob, retryableRows } from "./qualityRetry";
 import { HistoryTable, PageCard, PageEmpty, PageLayout } from "../bench/sparkdash/pageParts";
-import { qualityHistoryRow } from "../bench/sparkdash/historyRows";
+import { qualityHistoryRow, qualityThinkingProfile, type QualityThinkingProfile } from "../bench/sparkdash/historyRows";
 import { formatContextSize } from "../../shared/prefillBench.js";
 import { formatLlmBaseUrl } from "../../shared/llmTarget.js";
 
@@ -159,7 +160,42 @@ function pct(v: number | null | undefined): string {
   return v == null ? "—" : `${v.toFixed(1)}%`;
 }
 
-function runLabel(job: QualityBenchJob): string {
+const thinkingProfileLabel = (p: QualityThinkingProfile, t: TFunction<"benchmarks">) =>
+  p === "bounded" ? t("quality.profileBounded") : p === "fidelity-only" ? t("quality.profileFidelityOnly") : t("quality.profileStandard");
+
+const thinkingProfileDetail = (p: QualityThinkingProfile, t: TFunction<"benchmarks">) =>
+  p === "fidelity-only" ? t("quality.profileFidelityOnlyDetail") : thinkingProfileLabel(p, t);
+
+function ProfileBadge({ job, className }: { job: QualityBenchJob; className?: string }) {
+  const { t } = useTranslation("benchmarks");
+  const p = qualityThinkingProfile(job);
+  const tone = p === "bounded" ? " tag--acc" : p === "fidelity-only" ? " tag--info" : "";
+  return <span className={`tag${tone}${className ? ` ${className}` : ""}`}>{thinkingProfileLabel(p, t)}</span>;
+}
+
+function CompareProfilesError({ job, other, reason }: { job: QualityBenchJob; other: QualityBenchJob; reason: string | null }) {
+  const { t } = useTranslation("benchmarks");
+  return (
+    <>
+      <div className="q-cmp-profiles">
+        <span>A · {shortRunName(job, t("quality.thisRun"))}</span><ProfileBadge job={job} />
+        <span>B · {shortRunName(other, t("quality.otherRun"))}</span><ProfileBadge job={other} />
+      </div>
+      <p className="bench-sheet__error">{reason}</p>
+    </>
+  );
+}
+
+/** Resolve a failed Fidelity probe/skip status, recognizing legacy saved timeouts without mutating stored runs. */
+function fidelityFailStatus(status: string | null | undefined, reason: string | null | undefined): QualityFidelitySkip["status"] {
+  if (status === "timeout" || status === "busy" || status === "unavailable" || status === "unsupported") return status;
+  return /\btimed?\s*out\b|\btimeout\b/i.test(reason ?? "") ? "timeout" : "unsupported";
+}
+
+const fidelitySkipOf = (job: QualityBenchJob): QualityFidelitySkip | null =>
+  job.results.fidelitySkipped ?? (job.results.fidelityUnsupported ? { status: fidelityFailStatus(null, job.results.fidelityUnsupported), reason: job.results.fidelityUnsupported } : null);
+
+function runLabel(job: QualityBenchJob, t: TFunction<"benchmarks">): string {
   const when = new Date(job.startedAt).toLocaleString(undefined, {
     month: "short",
     day: "numeric",
@@ -169,6 +205,7 @@ function runLabel(job: QualityBenchJob): string {
   const parts = [when];
   if (job.config.label) parts.push(job.config.label);
   parts.push(job.config.modelId || "unknown model");
+  parts.push(thinkingProfileLabel(qualityThinkingProfile(job), t));
   if (Number.isInteger(job.config.port)) parts.push(`port ${job.config.port}`);
   parts.push(pct(job.results?.overallPct));
   return parts.join(" · ");
@@ -262,8 +299,11 @@ function buildShareText(
   compareRows: QualityCompareRow[]
 ): string {
   const lines: string[] = [];
+  const enT = i18n.getFixedT("en", "benchmarks");
   const model = job.config.modelId || "unknown model";
-  lines.push(`${model}${job.config.label ? ` [${job.config.label}]` : ""} | quality bench`);
+  const tp = qualityThinkingProfile(job);
+  const tpText = tp === "bounded" ? "Bounded thinking" : tp === "fidelity-only" ? "Fidelity only (prompt logprobs)" : "Standard";
+  lines.push(`${model}${job.config.label ? ` [${job.config.label}]` : ""} | quality bench | ${tpText}`);
   const overall = overallOf(job);
   lines.push(
     isRetryJob(job)
@@ -283,7 +323,7 @@ function buildShareText(
         ? cap.cap === 0
           ? "yes (actual tokens only, K = 0)"
           : `yes (K ≤ ${cap.cap ?? "?"})`
-        : "no"
+        : { timeout: "timed out", busy: "busy", unavailable: "unavailable", unsupported: "no" }[fidelityFailStatus(cap.status, cap.reason)]
       : "";
     lines.push(
       `Engine ${engineLine || "unknown"}${cap ? ` · prompt logprobs ${capText}` : ""}`
@@ -293,7 +333,7 @@ function buildShareText(
   for (const cat of QUALITY_CATEGORIES) {
     const s = job.results.categories?.[cat];
     if (!s) continue;
-    const notes = categoryNotes(cat, s, i18n.getFixedT("en", "benchmarks"));
+    const notes = categoryNotes(cat, s, enT);
     if (cat === "fidelity" || cat === "divergence") {
       lines.push(`${QUALITY_CATEGORY_LABELS[cat].padEnd(20)} ${`${s.scored ?? s.total} ${cat === "fidelity" ? "docs" : "items"}`.padStart(9)}  ${notes}`);
       continue;
@@ -303,13 +343,17 @@ function buildShareText(
       `${QUALITY_CATEGORY_LABELS[cat].padEnd(20)} ${`${s.passed}/${s.scored ?? s.total}`.padStart(7)}  ${pct(s.pct).padStart(6)}${ci ? ` (${formatCi(ci)})` : ""}${notes ? `  · ${notes}` : ""}`
     );
   }
-  if (job.results.fidelityUnsupported) lines.push(`Fidelity skipped: ${job.results.fidelityUnsupported}`);
+  const fidSkip = fidelitySkipOf(job);
+  if (fidSkip) {
+    const pre = { timeout: "Fidelity skipped (timed out)", busy: "Fidelity skipped (engine busy)", unavailable: "Fidelity skipped (probe unavailable)", unsupported: "Fidelity skipped" }[fidSkip.status];
+    lines.push(`${pre}: ${fidSkip.reason}`);
+  }
   if (job.results.skippedLongSizes?.length) {
     lines.push(`Long sizes skipped (above context): ${job.results.skippedLongSizes.map(formatContextSize).join(", ")}`);
   }
   if (compareJob && compareRows.length) {
     lines.push("");
-    lines.push(`Compared with: ${runLabel(compareJob)}`);
+    lines.push(`Compared with: ${runLabel(compareJob, enT)}`);
     const band = noiseBand(job, compareJob);
     const verdict = overallVerdict(compareRows, compareQualityOverall(job, compareJob), band?.overall ?? null);
     if (verdict) lines.push(`Overall: ${verdict.text}`);
@@ -352,13 +396,14 @@ function EngineLine({ job }: { job: QualityBenchJob }) {
   const rec = eng.record;
   const cap = eng.capabilities;
   const line = engineRecordLine(rec);
-  const fidelity = cap
-    ? cap.promptLogprobs
-      ? cap.cap === 0
-        ? t("quality.fidelityYesActualOnly")
-        : t("quality.fidelityYes", { cap: cap.cap ?? "?" })
-      : t("quality.fidelityNo", { reason: cap.reason ?? t("quality.fidelityUnsupportedReason") })
-    : null;
+  const capSt = cap && !cap.promptLogprobs ? fidelityFailStatus(cap.status, cap.reason) : null;
+  const fidelity = !cap ? null
+    : cap.promptLogprobs
+      ? (cap.cap === 0 ? t("quality.fidelityYesActualOnly") : t("quality.fidelityYes", { cap: cap.cap ?? "?" }))
+      : capSt === "timeout" ? t("quality.fidelityTimedOut", { reason: cap.reason ?? t("quality.fidelityTimeoutReason") })
+      : capSt === "busy" ? t("quality.fidelityBusy", { reason: cap.reason ?? t("quality.fidelityBusyReason") })
+      : capSt === "unavailable" ? t("quality.fidelityUnavailable", { reason: cap.reason ?? t("quality.fidelityUnavailableReason") })
+      : t("quality.fidelityNo", { reason: cap.reason ?? t("quality.fidelityUnsupportedReason") });
   const details: Array<[string, string]> = [];
   const push = (k: string, v: unknown) => {
     if (v != null && v !== "") details.push([k, typeof v === "object" ? JSON.stringify(v) : String(v)]);
@@ -391,6 +436,7 @@ function EngineLine({ job }: { job: QualityBenchJob }) {
     push(t("quality.engineFields.exactMode"), cap.exactMode);
   }
   push(t("quality.engineFields.concurrency"), job.config.concurrency);
+  push(t("quality.engineFields.thinkingProfile"), thinkingProfileDetail(qualityThinkingProfile(job), t));
   push(t("quality.engineFields.suiteScoring"), `v${job.config.suiteVersion} / v${job.config.scoringVersion ?? 1}`);
   if (job.results.longTokens) {
     push(
@@ -442,7 +488,7 @@ function FidelityCard({
 }) {
   const { t } = useTranslation("benchmarks");
   const s = job.results.categories?.fidelity;
-  const unsupported = job.results.fidelityUnsupported;
+  const skip = fidelitySkipOf(job);
   const bothHave = Boolean(job.results.fidelity?.sideFile && compareJob?.results?.fidelity?.sideFile);
   const [cmp, setCmp] = useState<QualityFidelityCompare | null>(null);
   const [cmpError, setCmpError] = useState<string | null>(null);
@@ -473,13 +519,18 @@ function FidelityCard({
     // onCompare is a state setter from the parent: stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sparkId, job.benchId, compareJob, bothHave]);
-  if (!s && !unsupported) return null;
+  if (!s && !skip) return null;
   const f = s?.fidelity;
   const rows = (job.results.items ?? []).filter((it) => it.category === "fidelity");
   const cmpByDoc = new Map((cmp?.docs ?? []).map((d) => [d.id, d]));
   const hasTopCmp = Boolean(
     cmp?.comparable && (cmp.top1AgreementPct != null || cmp.tailLossPct != null || cmp.divergence != null)
   );
+  const skipMessage = !skip ? null
+    : skip.status === "timeout" ? t("quality.fidelitySkippedTimeout", { reason: skip.reason })
+    : skip.status === "busy" ? t("quality.fidelitySkippedBusy", { reason: skip.reason })
+    : skip.status === "unavailable" ? t("quality.fidelitySkippedUnavailable", { reason: skip.reason })
+    : t("quality.fidelityUnsupported", { reason: skip.reason });
   return (
     <div className="q-fid">
       <div className="q-main__head">
@@ -492,7 +543,7 @@ function FidelityCard({
           </span>
         ) : null}
       </div>
-      {unsupported ? <p className="bench-sheet__hint q-fid__unsupported">{t("quality.fidelityUnsupported", { reason: unsupported })}</p> : null}
+      {skipMessage ? <p className="bench-sheet__hint q-fid__unsupported">{skipMessage}</p> : null}
       {f?.nll != null && (
         <div className="q-fid__stats">
           <div className="q-fid__stat">
@@ -671,7 +722,7 @@ function DivergenceCard({ job, compareJob }: { job: QualityBenchJob; compareJob:
 }
 
 /** The serving configuration of a run, one fact per key, for the comparison header. */
-function servingFacts(job: QualityBenchJob): Array<[string, string]> {
+function servingFacts(job: QualityBenchJob, t: TFunction<"benchmarks">): Array<[string, string]> {
   const rec = job.engine?.record;
   const q = rec?.quantization as { quant_method?: string; bits?: number } | null | undefined;
   return [
@@ -684,6 +735,7 @@ function servingFacts(job: QualityBenchJob): Array<[string, string]> {
     ["KV cache", rec?.kvCacheDtype || "—"],
     ["tensor parallel", rec?.tensorParallel != null ? String(rec.tensorParallel) : "—"],
     ["concurrency", String(job.config.concurrency)],
+    ["thinking profile", thinkingProfileDetail(qualityThinkingProfile(job), t)],
     ["suite / scoring", `v${job.config.suiteVersion} / v${job.config.scoringVersion ?? 1}`],
   ];
 }
@@ -698,8 +750,8 @@ const SERVING_KEYS = new Set(["unit", "engine", "build", "KV cache", "tensor par
  */
 function ComparisonHeader({ job, compareJob }: { job: QualityBenchJob; compareJob: QualityBenchJob }) {
   const { t } = useTranslation("benchmarks");
-  const a = servingFacts(job);
-  const b = new Map(servingFacts(compareJob));
+  const a = servingFacts(job, t);
+  const b = new Map(servingFacts(compareJob, t));
   const differing = a.filter(([k, v]) => b.get(k) !== v).map(([k]) => k);
   const serving = differing.filter((k) => SERVING_KEYS.has(k));
   return (
@@ -1014,7 +1066,7 @@ function ScoreCard({
         ) : (
           <Ring value={overall ?? 0} size={132} strokeWidth={11} labelSize={30} color={TIER_COLOR[qTier(overall)]} label={overall == null ? "—" : <>{overall.toFixed(1)}<span className="q-ring-pct">%</span></>} className="q-score__ring" />
         )}
-        {job.config.boundedThinking && <span className="q-score__hint">{t("quality.boundedThinking")}</span>}
+        <ProfileBadge job={job} className="q-score__profile" />
         {audit && !partial && job.status === "completed" && (
           <span className="q-score__hint" title={t("quality.auditHint")}>
             {t("quality.audit", { pct: audit.pct.toFixed(1), n: audit.excluded, passed: audit.passed, scored: audit.scored })}
@@ -1052,12 +1104,12 @@ function ScoreCard({
         <div className="q-runs">
           <div className="q-run q-run--a">
             <i aria-hidden />
-            <span className="q-run__name">A · {shortRunName(job, t("quality.thisRun"))}</span>
+            <span className="q-run__name">A · {shortRunName(job, t("quality.thisRun"))}<ProfileBadge job={job} className="q-run__profile" /></span>
             <span className="q-run__val">{pct(overall)}</span>
           </div>
           <div className="q-run q-run--b">
             <i aria-hidden />
-            <span className="q-run__name">B · {shortRunName(compareJob, t("quality.otherRun"))}</span>
+            <span className="q-run__name">B · {shortRunName(compareJob, t("quality.otherRun"))}<ProfileBadge job={compareJob} className="q-run__profile" /></span>
             <span className="q-run__val">{pct(overallOf(compareJob).pct)}</span>
           </div>
         </div>
@@ -1328,7 +1380,7 @@ export function QualityRunComparison({ job, compareJob }: { job: QualityBenchJob
         <ScoreCard job={job} compareJob={comparable.ok ? compareJob : null} compareRows={comparable.ok ? compareRows : []} />
         <CategoryBars job={job} compareJob={comparable.ok ? compareJob : null} compareRows={comparable.ok ? compareRows : []} />
       </div>
-      {!comparable.ok && <p className="bench-sheet__error">{comparable.reason}</p>}
+      {!comparable.ok && <CompareProfilesError job={job} other={compareJob} reason={comparable.reason} />}
       {comparable.ok && <ComparisonHeader job={job} compareJob={compareJob} />}
       {comparable.ok && <QuantDashboard job={job} compareJob={compareJob} compareRows={compareRows} fidelity={fidelityCmp} />}
       {comparable.ok && hasItems && compareRows.length === 0 && !fidelityCmp?.comparable && <p className="bench-sheet__hint">{t("quality.noSharedItems")}</p>}
@@ -1424,17 +1476,24 @@ export function QualityBenchDialog({
   const qualityCategories = useQualityCategoryLabels();
   const shareCardLabels = useShareCardLabels();
   const qualityCategoryHints = useQualityCategoryHints();
-  const historyLabels = { peakAt: t("history.peakAt"), streamAtOne: t("history.streamAtOne"), startContext: t("history.startContext"), bestAt: t("history.bestAt"), category: t("history.category"), categories: t("history.categories"), retrySubset: t("history.retrySubset") };
+  const historyLabels = {
+    peakAt: t("history.peakAt"), streamAtOne: t("history.streamAtOne"), startContext: t("history.startContext"), bestAt: t("history.bestAt"),
+    category: t("history.category"), categories: t("history.categories"), retrySubset: t("history.retrySubset"),
+    profileBounded: t("history.profileBounded"), profileStandard: t("history.profileStandard"), profileFidelityOnly: t("history.profileFidelityOnly"),
+  };
   const isPage = variant === "page";
   const open = isPage || openProp;
+  const profileGroup = useId();
   const [categories, setCategories] = useState<QualityCategory[]>([...QUALITY_DEFAULT_CATEGORIES]);
   const [longSizes, setLongSizes] = useState<number[]>([...QUALITY_DEFAULT_LONG_SIZES]);
   const [longItems, setLongItems] = useState(String(QUALITY_DEFAULT_LONG_ITEMS));
   const [concurrency, setConcurrency] = useState(String(QUALITY_DEFAULT_CONCURRENCY));
   const [label, setLabel] = useState("");
   const [noiseFloor, setNoiseFloor] = useState(false);
-  const [boundedThinking, setBoundedThinking] = useState(false);
+  // "auto" preselects Bounded thinking on eligible ds41-fast targets; an explicit Standard choice survives refreshes.
+  const [thinkingChoice, setThinkingChoice] = useState<"auto" | "bounded" | "standard">("auto");
   const canBound = engine === "ds41-fast" && (contextLength ?? 0) >= 65536 && !remoteTarget;
+  const setupFidelityOnly = categories.length > 0 && categories.every((c) => c === "fidelity");
   const [job, setJob] = useState<QualityBenchJob | null>(null);
   const [history, setHistory] = useState<QualityBenchJob[]>([]);
   // WP4: other units' saved runs (compare targets) and the pinned references per model family.
@@ -1462,6 +1521,9 @@ export function QualityBenchDialog({
   const [loadingLast, setLoadingLast] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const benchPort = remoteTarget?.port ?? llmPort;
+  const targetKey = `${sparkId}:${benchPort}:${remoteTarget ? formatLlmBaseUrl(remoteTarget) : "local"}`;
+  const prevTargetKey = useRef(targetKey);
+  useEffect(() => { if (prevTargetKey.current !== targetKey) { prevTargetKey.current = targetKey; setThinkingChoice("auto"); } }, [targetKey]);
   // The port picks the endpoint for a new run; which saved runs are listed (and offered
   // for comparison) is a separate choice, "all" by default so other endpoints stay reachable.
   const [historyScope, setHistoryScope] = useState<number | "all">("all");
@@ -1477,7 +1539,9 @@ export function QualityBenchDialog({
   }, []);
 
   const isRunning = job?.status === "running";
-  const boundedThinkingActive = isRunning ? Boolean(job?.config.boundedThinking) : canBound && boundedThinking;
+  const activeFidelityOnly = isRunning ? qualityThinkingProfile(job) === "fidelity-only" : setupFidelityOnly;
+  const boundedThinkingSelected = canBound && !setupFidelityOnly && (thinkingChoice === "auto" || thinkingChoice === "bounded");
+  const boundedThinkingActive = isRunning ? qualityThinkingProfile(job) === "bounded" : boundedThinkingSelected;
   const { mounted, visible } = useModalPresence(open);
 
   useEscape(onClose, open && !starting && !isPage);
@@ -1753,7 +1817,7 @@ export function QualityBenchDialog({
         concurrency: conc,
         label: label.trim(),
         noiseFloor,
-        ...(canBound && boundedThinking ? { boundedThinking: true } : {}),
+        ...(boundedThinkingSelected ? { boundedThinking: true } : {}),
         modelId: modelId || undefined,
         ...(remoteTarget ? { host: remoteTarget.host, tls: remoteTarget.tls } : {}),
       });
@@ -2107,13 +2171,6 @@ export function QualityBenchDialog({
                     title={t("quality.concurrencyTitle")}
                   />
                 </label>
-                {canBound && (
-                  <label className="qrun__field qrun__check" title={t("quality.boundedHint")}>
-                    <input type="checkbox" checked={boundedThinkingActive} disabled={starting || isRunning}
-                      onChange={(e) => setBoundedThinking(e.target.checked)} />
-                    <span>{t("quality.boundedThinking")}</span>
-                  </label>
-                )}
                 <label className="qrun__field qrun__check" title={t("quality.noiseFloorTitle")}>
                   <input
                     type="checkbox"
@@ -2136,7 +2193,22 @@ export function QualityBenchDialog({
                   />
                 </label>
                 {isPage ? <div className="qrun__go">{runControl}</div> : null}
-                {canBound && <p className="qrun__note">{t("quality.boundedOptInHint")}</p>}
+                <fieldset className="qrun__profile" disabled={starting || isRunning}>
+                  <legend>{t("quality.thinkingProfile")}</legend>
+                  {activeFidelityOnly ? (
+                    <><div className="qrun__profile-row"><span className="tag tag--info">{t("quality.profileFidelityOnly")}</span></div><p className="qrun__note">{t("quality.profileFidelityOnlyHint")}</p></>
+                  ) : canBound ? (
+                    <>
+                      <div className="q-retry__radios">
+                        <label className="q-retry__radio"><input type="radio" name={profileGroup} checked={boundedThinkingActive} onChange={() => setThinkingChoice("bounded")} /><span>{t("quality.profileBoundedRecommended")}</span></label>
+                        <label className="q-retry__radio"><input type="radio" name={profileGroup} checked={!boundedThinkingActive} onChange={() => setThinkingChoice("standard")} /><span>{t("quality.profileStandard")}</span></label>
+                      </div>
+                      <p className="qrun__note">{boundedThinkingActive ? t("quality.boundedSelectedHint") : t("quality.standardSelectedHint")}</p>
+                    </>
+                  ) : (
+                    <><div className="qrun__profile-row"><span className={`tag${boundedThinkingActive ? " tag--acc" : ""}`}>{boundedThinkingActive ? t("quality.profileBounded") : t("quality.profileStandard")}</span></div><p className="qrun__note">{boundedThinkingActive ? t("quality.boundedSelectedHint") : t("quality.standardOnlyHint")}</p></>
+                  )}
+                </fieldset>
               </div>
             </section>
           )}
@@ -2172,11 +2244,10 @@ export function QualityBenchDialog({
                 </div>
                 {job.progress.message ? <p className="bench-sheet__hint">{job.progress.message}</p> : null}
               </div>
-              {currentIsRetry && (
-                <div className="q-retry__badges">
-                  <span className="q-ref-badge">{t("quality.retry.subsetBadge", { count: job.config.retryItemIds?.length ?? job.progress.total })}</span>
-                  {job.config.boundedThinking ? <span className="q-note-tag">{t("quality.boundedThinking")}</span> : null}
-                </div>
+              {currentIsRetry ? (
+                <div className="q-retry__badges"><span className="q-ref-badge">{t("quality.retry.subsetBadge", { count: job.config.retryItemIds?.length ?? job.progress.total })}</span><ProfileBadge job={job} /></div>
+              ) : (
+                <div className="q-profile-row"><span>{t("quality.thinkingProfile")}</span><ProfileBadge job={job} /></div>
               )}
               <RunWarnings job={job} />
               <CategoryTable job={job} />
@@ -2193,6 +2264,7 @@ export function QualityBenchDialog({
                 <span className={`bench-status-pill bench-status-pill--${job.status}`}>
                   {statusLabel(job.status)}
                 </span>
+                <ProfileBadge job={job} />
                 <span className="bench-status-meta">
                   {new Date(job.startedAt).toLocaleString()} · {formatDuration(job.durationMs)}
                 </span>
@@ -2216,7 +2288,7 @@ export function QualityBenchDialog({
                     <option value="">{t("quality.pickRun")}</option>
                     {compareChoices.map((h) => (
                       <option key={h.benchId} value={h.benchId}>
-                        {runLabel(h)}
+                        {runLabel(h, t)}
                         {pinnedRef?.benchId === h.benchId ? ` · ${t("quality.referenceTag")}` : ""}
                       </option>
                     ))}
@@ -2224,7 +2296,7 @@ export function QualityBenchDialog({
                       <optgroup label={t("quality.otherUnits")}>
                         {fleetChoices.map((h) => (
                           <option key={h.benchId} value={h.benchId}>
-                            {h.unit?.name || h.sparkId} · {runLabel(h)}
+                            {h.unit?.name || h.sparkId} · {runLabel(h, t)}
                             {pinnedRef?.benchId === h.benchId ? ` · ${t("quality.referenceTag")}` : ""}
                           </option>
                         ))}
@@ -2243,7 +2315,7 @@ export function QualityBenchDialog({
                       <ScoreCard job={job} compareJob={cmp && comparable.ok ? cmp : null} compareRows={cmp ? compareRows : []} />
                       <CategoryBars job={job} compareJob={cmp && comparable.ok ? cmp : null} compareRows={cmp ? compareRows : []} />
                     </div>
-                    {cmp && !comparable.ok && <p className="bench-sheet__error">{comparable.reason}</p>}
+                    {cmp && !comparable.ok && <CompareProfilesError job={job} other={cmp} reason={comparable.reason} />}
                     {cmp && comparable.ok && <PlainVerdictCard job={job} compareJob={cmp} compareRows={compareRows} fidelity={fidelityCmp} />}
                     {cmp && comparable.ok && <ComparisonHeader job={job} compareJob={cmp} />}
                     {cmp && comparable.ok && <QuantDashboard job={job} compareJob={cmp} compareRows={compareRows} fidelity={fidelityCmp} />}

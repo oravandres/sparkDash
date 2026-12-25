@@ -412,3 +412,116 @@ test("thinkingWarnings flags a thinking-off category that reasons or truncates, 
   assert.deepEqual(thinkingWarnings(on), []);
   assert.deepEqual(thinkingWarnings(quiet.map((x) => ({ ...x, error: "boom", reasoningTokens: 5 }))), []);
 });
+
+test("probePromptLogprobs classifies timeout, busy and unavailable separately from unsupported", async () => {
+  for (const [status, expected] of [[400, "unsupported"], [504, "timeout"], [429, "busy"], [503, "unavailable"]]) {
+    const r = await probePromptLogprobs("http://x", "m", { fetchImpl: async () => jsonResponse(status, { error: { message: `s${status}` } }) });
+    assert.equal(r.status, expected);
+  }
+  const timedOut = await probePromptLogprobs("http://x", "m", {
+    probeTimeoutMs: 25,
+    fetchImpl: async (_u, init) => new Promise((_r, rej) => init.signal.addEventListener("abort", () => rej(init.signal.reason), { once: true })),
+  });
+  assert.equal(timedOut.status, "timeout");
+  const connErr = await probePromptLogprobs("http://x", "m", { fetchImpl: async () => { throw new Error("ECONNREFUSED"); } });
+  assert.equal(connErr.status, "unavailable");
+});
+
+test("probeEngine on ds41-fast: skips non-Fidelity probes, waits for live idle on Fidelity, retries timeout once, never treats unknown as idle", async () => {
+  const probeIds = [671, 4787, 13769, 46012, 54994, 1060, 270, 41638, 6397, 16];
+  const zeroRows = [null, ...probeIds.slice(1).map((id, idx) => ({ [String(id)]: { logprob: -0.5 - idx * 0.1 } }))];
+  const textRes = (status, body) => ({ status, ok: status >= 200 && status < 300, text: async () => body, json: async () => JSON.parse(body) });
+  const IDLE = "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n";
+  const fastIdle = { waitMs: 60, pollMs: 10, retryDelayMs: 10, retryWaitMs: 60, requestTimeoutMs: 50, probeTimeoutMs: 50 };
+  const ds41Model = jsonResponse(200, { data: [{ id: "DS41", owned_by: "ds41", max_model_len: 1048576 }] });
+  const okHealth = jsonResponse(200, { status: "ok" });
+  const route = (handlers) => async (url, init = {}) => {
+    const p = new URL(url).pathname;
+    if (handlers.onPath) handlers.onPath(p);
+    return handlers[p] ? handlers[p](init) : p === "/v1/models" ? ds41Model : p === "/health" ? okHealth : jsonResponse(404, {});
+  };
+
+  // 1. Non-Fidelity ds41-fast run (discovered via owned_by="ds41") skips /metrics and /v1/completions.
+  const nonFidPaths = [];
+  const nonFid = await probeEngine("http://x", {
+    fidelityRequested: false,
+    fetchImpl: async (url) => { nonFidPaths.push(new URL(url).pathname); if (url.endsWith("/v1/models")) return ds41Model; throw new Error(url); },
+  });
+  assert.deepEqual([nonFid.record.backend, nonFid.capabilities, nonFidPaths], ["ds41-fast", null, ["/v1/models"]]);
+
+  // 2. Busy running & queued -> waits for live idle -> transient timeout on K=0 -> waits idle -> single retry succeeds.
+  let poll = 0, k0 = 0;
+  const statuses = [], events = [];
+  const retryOk = await probeEngine("http://x", {
+    backend: "ds41-fast", fidelityRequested: true, ds41Idle: fastIdle, onStatus: (m) => statuses.push(m),
+    fetchImpl: route({
+      onPath: (p) => events.push(p),
+      "/metrics": () => textRes(200, ++poll === 1 ? "vllm:num_requests_running 2\nvllm:num_requests_waiting 0\n" : poll === 2 ? "vllm:num_requests_running 0\nvllm:num_requests_waiting 1\n" : poll === 4 ? "ds41_active_slots 1\nds41_queue_depth 0\n" : IDLE),
+      "/tokenize": () => jsonResponse(200, { tokens: probeIds }),
+      "/v1/completions": (init) => {
+        if (JSON.parse(init.body).prompt_logprobs === 1) return jsonResponse(400, { error: { message: "Only prompt_logprobs=0" } });
+        if (++k0 === 1) throw new Error("The operation was aborted due to timeout");
+        return jsonResponse(200, { choices: [{ text: " a", prompt_logprobs: zeroRows }], usage: { prompt_tokens: probeIds.length } });
+      },
+    }),
+  });
+  assert.deepEqual([retryOk.capabilities.promptLogprobs, retryOk.capabilities.status, retryOk.capabilities.cap, retryOk.capabilities.retried, k0], [true, "supported", 0, true, 2]);
+  assert.ok(statuses.some((s) => /2 running/i.test(s)) && statuses.some((s) => /1 queued/i.test(s)) && statuses.some((s) => /timed out/i.test(s)));
+  assert.ok(events.indexOf("/metrics") < events.indexOf("/v1/completions"));
+
+  // 3. Unknown metrics, unhealthy /health (vs busy/draining /health), and persistently busy metrics never probe /v1/completions.
+  let blockedCalls = 0;
+  for (const [metricsBody, healthRes, want] of [
+    ["ds41_steps_total 10\n", okHealth, "unavailable"],
+    ["ds41_active_slots 0\nvllm:num_requests_running NaN\nvllm:num_requests_waiting 0\n", okHealth, "unavailable"],
+    ["vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n", okHealth, "busy"],
+    [IDLE, jsonResponse(503, { status: "draining" }), "busy"],
+    [IDLE, jsonResponse(503, { status: "unhealthy" }), "unavailable"],
+    [IDLE, jsonResponse(200, { ok: false }), "unavailable"],
+  ]) {
+    const r = await probeEngine("http://x", {
+      backend: "ds41-fast", fidelityRequested: true, ds41Idle: { ...fastIdle, waitMs: 25 },
+      fetchImpl: route({ "/metrics": () => textRes(200, metricsBody), "/health": () => healthRes, "/v1/completions": () => (++blockedCalls, jsonResponse(200, {})) }),
+    });
+    assert.deepEqual([r.capabilities.promptLogprobs, r.capabilities.status], [false, want]);
+  }
+  assert.equal(blockedCalls, 0);
+
+  // 4. Definitively unsupported (404) does NOT retry; two consecutive timeouts stop after 1 retry; skipped retry wait omits retried.
+  let calls404 = 0, callsTo = 0, skipPoll = 0, skipComp = 0;
+  const unsup = await probeEngine("http://x", {
+    backend: "ds41-fast", fidelityRequested: true, ds41Idle: fastIdle,
+    fetchImpl: route({ "/metrics": () => textRes(200, IDLE), "/v1/completions": () => (++calls404, textRes(404, "Not Found")) }),
+  });
+  assert.deepEqual([unsup.capabilities.status, calls404], ["unsupported", 1]);
+
+  const dblTo = await probeEngine("http://x", {
+    backend: "ds41-fast", fidelityRequested: true, ds41Idle: fastIdle,
+    fetchImpl: route({
+      "/metrics": () => textRes(200, IDLE),
+      "/v1/completions": (init) => { if (JSON.parse(init.body).prompt_logprobs === 1) return jsonResponse(400, { error: { message: "Only 0" } }); callsTo += 1; throw new Error("The operation was aborted due to timeout"); },
+    }),
+  });
+  assert.deepEqual([dblTo.capabilities.status, dblTo.capabilities.retried, callsTo], ["timeout", true, 2]);
+
+  const retrySkipped = await probeEngine("http://x", {
+    backend: "ds41-fast", fidelityRequested: true, ds41Idle: { ...fastIdle, retryWaitMs: 25 },
+    fetchImpl: route({
+      "/metrics": () => textRes(200, ++skipPoll === 1 ? IDLE : "vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n"),
+      "/v1/completions": () => { skipComp += 1; throw new Error("The operation was aborted due to timeout"); },
+    }),
+  });
+  assert.deepEqual([retrySkipped.capabilities.status, retrySkipped.capabilities.retried, skipComp], ["busy", undefined, 1]);
+
+  // 5. Cancellation during idle wait aborts promptly without /v1/completions.
+  const ctrl = new AbortController();
+  let cancelCalls = 0;
+  const t0 = Date.now();
+  setTimeout(() => ctrl.abort(), 20);
+  const cancelled = await probeEngine("http://x", {
+    backend: "ds41-fast", fidelityRequested: true, signal: ctrl.signal, ds41Idle: { ...fastIdle, waitMs: 5_000, pollMs: 1_000 },
+    fetchImpl: route({ "/metrics": () => textRes(200, "vllm:num_requests_running 3\nvllm:num_requests_waiting 2\n"), "/v1/completions": () => (++cancelCalls, jsonResponse(404, {})) }),
+  });
+  assert.ok(Date.now() - t0 < 1000);
+  assert.deepEqual([cancelled.capabilities.status, cancelCalls], ["cancelled", 0]);
+});

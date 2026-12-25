@@ -120,7 +120,12 @@ export function HistoryTable({
                   <span className={`tag ${STATUS_TONE[r.status]} bp-status`}>{r.status}</span>
                 ) : null}
               </td>
-              <td className="bp-clip">{r.label}</td>
+              <td>
+                <span className="inline-flex max-w-full items-center gap-1.5 min-w-0">
+                  {r.badge ? <span className={`tag${r.badgeTone ? ` tag--${r.badgeTone}` : ""} shrink-0 !px-1.5 !py-0.5 !text-[11px]`}>{r.badge}</span> : null}
+                  <span className="bp-clip" title={r.label !== "—" ? r.label : undefined}>{r.label}</span>
+                </span>
+              </td>
               <td className="bp-clip bp-model mono" title={r.model ?? undefined}>
                 {r.model ?? "—"}
                 {r.port != null ? <small> :{r.port}</small> : null}

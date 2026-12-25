@@ -363,6 +363,7 @@ function resultsSummary(results) {
     ...(results.overallCi ? { overallCi: results.overallCi } : {}),
     ...(results.warnings?.length ? { warnings: results.warnings } : {}),
     ...(results.fidelity ? { fidelity: results.fidelity } : {}),
+    ...(results.fidelitySkipped ? { fidelitySkipped: results.fidelitySkipped } : {}),
     ...(results.fidelityUnsupported ? { fidelityUnsupported: results.fidelityUnsupported } : {}),
   };
 }
@@ -429,6 +430,7 @@ export class QualityBenchManager {
     this.activePath = activePath;
     /** @type {((kind: string, job: object) => void) | null} */
     this._onEvent = null;
+    this._ds41IdleOptions = null;
     this._lastCheckpoint = 0;
     this._pendingActive = null;
     this._checkpointTimer = null;
@@ -441,6 +443,11 @@ export class QualityBenchManager {
   /** Optional sink invoked once when a job reaches completed/failed/cancelled. */
   setEventSink(fn) {
     this._onEvent = typeof fn === "function" ? fn : null;
+  }
+
+  /** Optional ds41-fast idle-wait timing overrides (used by tests). */
+  setDs41IdleOptions(opts) {
+    this._ds41IdleOptions = opts && typeof opts === "object" ? { ...opts } : null;
   }
 
   _emitFinished(job) {
@@ -1245,7 +1252,9 @@ export class QualityBenchManager {
       }
 
       // WP0: what the engine is and what it can do, on the run itself. A probe that fails leaves
-      // a reason, never a failed run.
+      // a reason, never a failed run. On ds41-fast, skip prompt_logprobs probing when Fidelity
+      // was not requested, and wait for a live idle window when Fidelity is requested.
+      const fidelityRequested = !job.config.retryOf && job.config.categories.includes("fidelity");
       if (!signal.aborted) {
         job.progress.message = "Probing engine…";
         this._checkpointActive();
@@ -1256,6 +1265,14 @@ export class QualityBenchManager {
             signal,
             backend: job._backend,
             logprobs: !job.config.retryOf,
+            fidelityRequested,
+            onStatus: (msg) => {
+              if (typeof msg === "string" && msg && !job.paused) {
+                job.progress.message = msg;
+                this._checkpointActive(false);
+              }
+            },
+            ds41Idle: this._ds41IdleOptions,
           });
         } catch (err) {
           job.engine = { record: null, capabilities: null, error: err?.message || String(err), probedAt: Date.now() };
@@ -1270,6 +1287,15 @@ export class QualityBenchManager {
           if (rec?.backend && job._retrySourceBackend && rec.backend !== job._retrySourceBackend) throw new Error(`Served engine (${rec.backend}) does not match retry source (${job._retrySourceBackend})`);
           if (rec?.contextLength && job._retrySourceContext && rec.contextLength !== job._retrySourceContext) throw new Error(`Served context (${rec.contextLength}) does not match retry source (${job._retrySourceContext})`);
         }
+      }
+      if (signal.aborted) {
+        if (job.status === "running") {
+          job.status = "cancelled";
+          job.error = "Cancelled by user";
+          job.progress.message = "Cancelled";
+          job.progress.currentCategory = null;
+        }
+        return;
       }
 
       const { run: longSizes, skipped } = longSizesForContext(job.config.longSizes, job.config.contextLength);
@@ -1291,13 +1317,17 @@ export class QualityBenchManager {
           throw new Error("Selected retry items could not be regenerated from the canonical suite");
         }
       }
-      // WP2 fidelity: only where the probe measured prompt logprobs; "unsupported" is reported on
-      // the run, never run into eight errors.
+      // WP2 fidelity: only where the probe measured prompt logprobs; distinguish definitive
+      // unsupport from transient timeout/busy/unavailable skips.
       const fidelityItems = items.filter((it) => it.category === "fidelity");
       if (fidelityItems.length) {
         const cap = job.engine?.capabilities;
         if (!cap || cap.promptLogprobs !== true) {
-          job.results.fidelityUnsupported = cap?.reason || "the engine returns no prompt log-probabilities";
+          const skipStatus = !cap ? "unavailable" : cap.status === "timeout" || cap.status === "busy" || cap.status === "unavailable" ? cap.status : "unsupported";
+          const fallback = { timeout: "the Fidelity probe timed out", busy: "the engine stayed busy before the Fidelity probe", unavailable: "the Fidelity probe could not reach the engine", unsupported: "the engine returns no prompt log-probabilities" };
+          const reason = cap?.reason || (!cap ? job.engine?.error : null) || fallback[skipStatus];
+          job.results.fidelitySkipped = { status: skipStatus, reason };
+          if (skipStatus === "unsupported") job.results.fidelityUnsupported = reason;
           items = items.filter((it) => it.category !== "fidelity");
         } else {
           const k = fidelityK(cap);
@@ -1330,9 +1360,11 @@ export class QualityBenchManager {
         this._updateSummary(job);
       }
       if (!items.length) {
+        const sk = job.results.fidelitySkipped;
+        const prefix = { timeout: "Fidelity probe timed out", busy: "Engine stayed busy before fidelity probe", unavailable: "Fidelity probe unavailable", unsupported: "Nothing to run — fidelity is unsupported on this engine" };
         throw new Error(
-          job.results.fidelityUnsupported
-            ? `Nothing to run — fidelity is unsupported on this engine: ${job.results.fidelityUnsupported}`
+          sk ? `${prefix[sk.status]}: ${sk.reason}`
+            : job.results.fidelityUnsupported ? `${prefix.unsupported}: ${job.results.fidelityUnsupported}`
             : "Nothing to run — every selected long size exceeds the model context"
         );
       }

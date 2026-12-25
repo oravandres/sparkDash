@@ -1,11 +1,11 @@
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteQualityBenchRun, getQualityBench, getQualityFidelityCompare, listQualityBench, listQualityBenchFleet, pauseQualityBench, resumeQualityBench } from "../../api/client";
+import { deleteQualityBenchRun, getQualityBench, getQualityFidelityCompare, listQualityBench, listQualityBenchFleet, pauseQualityBench, resumeQualityBench, startQualityBench } from "../../api/client";
 import type { QualityBenchDefaults, QualityBenchJob } from "../../api/types";
 import { mcnemarExactP } from "../../shared/qualityBench.js";
 import { flush, render } from "../../testing/render";
 import { setLocale } from "../../i18n";
-import { QualityBenchDialog } from "./QualityBenchDialog";
+import { QualityBenchDialog, qualityComparisonText } from "./QualityBenchDialog";
 
 vi.mock("../../api/client", () => ({
   cancelQualityBench: vi.fn(),
@@ -735,7 +735,7 @@ describe("QualityBenchDialog", () => {
     }
   });
 
-  it("shows thinking on for qa, tokenizer, follow and mmlu cards when bounded thinking is opted in", async () => {
+  it("shows thinking on for qa, tokenizer, follow and mmlu cards when bounded thinking is preselected and clears it when Standard is selected", async () => {
     vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: null, history: [], defaults });
     const { container, root } = render(
       <QualityBenchDialog variant="page" sparkId="s1" llmPort={8888} modelId="m" contextLength={65536} engine="ds41-fast" onClose={() => {}} />
@@ -746,12 +746,135 @@ describe("QualityBenchDialog", () => {
         .find((c) => c.querySelector(".qsel-card__name")?.firstChild?.textContent === name)
         ?.querySelector(".qsel-card__meta small")?.textContent ?? null;
     const extra = ["QA", "Tokenizer", "Instruction following", "MMLU"];
+    expect(extra.map(cardTag)).toEqual(["thinking on", "thinking on", "thinking on", "thinking on"]);
+    expect(cardTag("Reasoning")).toBe("thinking on");
+    expect(cardTag("Long-context recall")).toBeNull();
+    const standardRadio = container.querySelectorAll('.qrun__profile input[type="radio"]')[1] as HTMLInputElement;
+    await act(async () => standardRadio.click());
     expect(extra.map(cardTag)).toEqual([null, null, null, null]);
     expect(cardTag("Reasoning")).toBe("thinking on");
-    const toggle = [...container.querySelectorAll("label.qrun__check")].find((l) => l.textContent?.includes("Bounded thinking"))?.querySelector('input[type="checkbox"]') as HTMLInputElement;
-    await act(async () => toggle.click());
-    expect(extra.map(cardTag)).toEqual(["thinking on", "thinking on", "thinking on", "thinking on"]);
-    expect(cardTag("Long-context recall")).toBeNull();
     await act(async () => root.unmount());
+  });
+
+  it("preselects Bounded thinking on eligible ds41-fast (incl. Full), keeps explicit Standard across refreshes, respects incompatible targets and avoids Fidelity-only thinking claims", async () => {
+    vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: null, history: [], defaults });
+    vi.mocked(startQualityBench).mockReset().mockResolvedValue(run("b-started", "", [true], "a"));
+    const props = { variant: "page" as const, sparkId: "s1", llmPort: 18000, modelId: "DS41", contextLength: 1048576, engine: "ds41-fast", onClose: () => {} };
+    const { container, root } = render(<QualityBenchDialog {...props} />);
+    await flush();
+    const radios = (c: ParentNode = container) => [...c.querySelectorAll('.qrun__profile input[type="radio"]')] as HTMLInputElement[];
+    const clickBtn = (text: string) => act(async () => ([...container.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement).click());
+
+    // Preselected on eligible ds41-fast including Select all (Full).
+    expect(radios().map((r) => r.checked)).toEqual([true, false]);
+    await clickBtn("Select all");
+    expect(radios().map((r) => r.checked)).toEqual([true, false]);
+    await clickBtn("Run quality bench");
+    await flush();
+    expect(vi.mocked(startQualityBench).mock.calls[0][1].boundedThinking).toBe(true);
+
+    // Explicit Standard survives prop/engine refresh blips.
+    vi.mocked(startQualityBench).mockClear();
+    await act(async () => radios()[1].click());
+    await act(async () => root.render(<QualityBenchDialog {...props} engine={null} contextLength={null} />));
+    await act(async () => root.render(<QualityBenchDialog {...props} engine="ds41-fast" contextLength={1048576} />));
+    expect(radios().map((r) => r.checked)).toEqual([false, true]);
+    await clickBtn("Run quality bench");
+    await flush();
+    expect(vi.mocked(startQualityBench).mock.calls[0][1].boundedThinking).toBeUndefined();
+
+    // Fidelity-only omits boundedThinking and makes no misleading thinking claim.
+    vi.mocked(startQualityBench).mockClear();
+    await act(async () => radios()[0].click());
+    await clickBtn("Defaults");
+    for (const name of ["Fidelity", "QA", "Reasoning", "Arithmetic chain", "State tracking", "GSM8K (Platinum)", "MMLU-Pro"]) {
+      const chip = [...container.querySelectorAll(".qsel-card")].find((c) => c.querySelector(".qsel-card__name")?.firstChild?.textContent === name) as HTMLButtonElement;
+      await act(async () => chip.click());
+    }
+    const pText = container.querySelector(".qrun__profile")?.textContent ?? "";
+    expect(pText).toContain("Fidelity only");
+    expect(pText).not.toContain("Bounded thinking (recommended)");
+    await clickBtn("Run quality bench");
+    await flush();
+    expect(vi.mocked(startQualityBench).mock.calls[0][1].categories).toEqual(["fidelity"]);
+    expect(vi.mocked(startQualityBench).mock.calls[0][1].boundedThinking).toBeUndefined();
+    await act(async () => root.unmount());
+
+    // Delayed telemetry arrival auto-preselects Bounded thinking; incompatible engines/contexts stay Standard.
+    const delayed = render(<QualityBenchDialog {...props} engine={null} contextLength={null} />);
+    await flush();
+    expect(radios(delayed.container)).toHaveLength(0);
+    await act(async () => delayed.root.render(<QualityBenchDialog {...props} engine="ds41-fast" contextLength={65536} />));
+    expect(radios(delayed.container).map((r) => r.checked)).toEqual([true, false]);
+    await act(async () => delayed.root.render(<QualityBenchDialog {...props} engine="vllm" contextLength={1048576} />));
+    expect(radios(delayed.container)).toHaveLength(0);
+    expect(delayed.container.querySelector(".qrun__profile")?.textContent).toContain("Standard");
+    await act(async () => delayed.root.unmount());
+  });
+
+  it("displays profile on results/history/compare and separates Fidelity timeout/busy/unavailable skips from unsupported", async () => {
+    const mkEng = (capabilities: NonNullable<QualityBenchJob["engine"]>["capabilities"]) =>
+      ({ probedAt: 1, modelsReachable: true, record: { backend: "ds41-fast", modelId: "DS41" } as NonNullable<QualityBenchJob["engine"]>["record"], capabilities });
+    const openPage = () => render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" onClose={() => {}} />);
+    const bounded = run("b-bnd", "bnd", [true, true], "a");
+    bounded.config.boundedThinking = true;
+    bounded.config.categories = ["qa", "fidelity"];
+    bounded.engine = mkEng({ promptLogprobs: false, status: "timeout", shape: null, reason: "prompt_logprobs=0 timed out", probedAt: 1 });
+    bounded.results.fidelitySkipped = { status: "timeout", reason: "prompt_logprobs=0 timed out" };
+    const legacy = run("b-leg", "legacy", [true, false], "b");
+    const fidOnly = run("b-fid", "fid", [true], "c");
+    fidOnly.config.categories = ["fidelity"];
+    fidOnly.config.profile = "fidelity";
+    fidOnly.results.overallPct = null;
+    fidOnly.results.categories = { fidelity: { passed: 1, total: 1, scored: 1, pct: null, errors: 0, meanCompletionTokens: 0, hitMaxTokens: 0 } };
+    vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: bounded, history: [bounded, legacy, fidOnly], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(legacy);
+
+    const { container, root } = openPage();
+    await flush();
+    expect(container.querySelector(".bench-status-row")?.textContent).toContain("Bounded thinking");
+    expect(container.querySelector(".q-engine")?.textContent).toContain("timed out");
+    expect(container.querySelector(".q-engine")?.textContent).not.toContain("prompt logprobs: no");
+    expect(container.querySelector(".q-fid__unsupported")?.textContent).toContain("probe timeout");
+
+    const hRows = [...([...container.querySelectorAll("table")].find((t) => (t.querySelector("thead")?.textContent ?? "").includes("Label"))!.querySelectorAll("tbody tr"))].map((tr) => tr.textContent ?? "");
+    expect(hRows[0]).toContain("Bounded thinking");
+    expect(hRows[1]).toContain("Standard");
+    expect(hRows[2]).toContain("Fidelity only");
+    expect(hRows[2]).not.toContain("Standard");
+    const opts = [...(container.querySelector(".q-pick select") as HTMLSelectElement).options].map((o) => o.textContent ?? "");
+    expect(opts.some((o) => o.includes("legacy") && o.includes("Standard"))).toBe(true);
+    expect(opts.some((o) => o.includes("fid") && o.includes("Fidelity only") && !o.includes("Standard"))).toBe(true);
+    try {
+      await act(() => setLocale("zh-CN"));
+      expect(container.querySelector(".bench-status-row")?.textContent).toContain("限额思考");
+      expect(container.querySelector(".q-fid__unsupported")?.textContent).toContain("超时");
+    } finally { await act(() => setLocale("en")); }
+    await act(async () => root.unmount());
+
+    // Legacy saved timeout (112de642 shape, no status/fidelitySkipped) renders timed out without mutating stored data; legacy 404 stays unsupported.
+    const toMsg = "prompt_logprobs=0 request failed: The operation was aborted due to timeout";
+    const legTo = run("112de642", "old-to", [true, false], "d");
+    legTo.engine = mkEng({ promptLogprobs: false, shape: null, reason: toMsg, probedAt: 1 });
+    legTo.results.fidelityUnsupported = toMsg;
+    const leg404 = run("old-404", "old-404", [true, false], "e");
+    leg404.engine = mkEng({ promptLogprobs: false, shape: null, reason: "HTTP 404: Not Found", probedAt: 1 });
+    leg404.results.fidelityUnsupported = "HTTP 404: Not Found";
+    vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: legTo, history: [legTo, leg404], defaults });
+    const vTo = openPage();
+    await flush();
+    expect(vTo.container.querySelector(".q-engine")?.textContent).toContain("prompt logprobs: timed out");
+    expect(vTo.container.querySelector(".q-engine")?.textContent).not.toContain("prompt logprobs: no");
+    expect(vTo.container.querySelector(".q-fid__unsupported")?.textContent).toContain("Fidelity skipped after probe timeout:");
+    expect(qualityComparisonText(legTo, leg404)).toMatch(/prompt logprobs timed out[\s\S]*Fidelity skipped \(timed out\):/);
+    expect([legTo.results.fidelitySkipped, legTo.engine.capabilities?.status]).toEqual([undefined, undefined]);
+    await act(async () => vTo.root.unmount());
+    vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: leg404, history: [leg404], defaults });
+    const v404 = openPage();
+    await flush();
+    expect(v404.container.querySelector(".q-engine")?.textContent).toContain("prompt logprobs: no");
+    expect(v404.container.querySelector(".q-fid__unsupported")?.textContent).toContain("Fidelity was skipped: HTTP 404");
+    expect(qualityComparisonText(leg404, legTo)).toMatch(/prompt logprobs no[\s\S]*Fidelity skipped: HTTP 404/);
+    await act(async () => v404.root.unmount());
   });
 });
