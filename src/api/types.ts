@@ -2583,13 +2583,18 @@ export interface QualityEngineRecord {
   fileSizeBytes?: number | null;
 }
 
+export type QualityFidelityProbeStatus = "supported" | "unsupported" | "timeout" | "busy" | "unavailable" | "cancelled";
+
 /** WP0: what the engine was measured to do (never inferred from its name). */
 export interface QualityEngineCapabilities {
   promptLogprobs: boolean;
+  /** Outcome classification distinguishing definitive unsupport from transient timeout/busy/unavailable. */
+  status?: QualityFidelityProbeStatus;
   /** "openai-completions" (vLLM / TensorFold shape) when supported. */
   shape: string | null;
   reason: string | null;
   probedAt: number;
+  retried?: boolean;
   positions?: number;
   promptTokens?: number | null;
   aligned?: boolean | null;
@@ -2729,7 +2734,9 @@ export interface QualityBenchResults {
   warnings?: QualityRunWarning[];
   /** WP2: corpus and K the fidelity category scored with. */
   fidelity?: QualityFidelityInfo;
-  /** WP2: why the fidelity category was skipped on this engine. */
+  /** WP2: why the fidelity category was skipped (distinguishes unsupported from timeout/busy/unavailable). */
+  fidelitySkipped?: QualityFidelitySkip;
+  /** WP2: why the fidelity category was skipped on an engine that definitively lacks prompt logprobs. */
   fidelityUnsupported?: string;
   /** Long sizes skipped because they exceed the model context. */
   skippedLongSizes: number[];
@@ -2739,6 +2746,11 @@ export interface QualityBenchResults {
   noise?: QualityNoiseSummary | null;
   /** Measured prompt tokens per long size (the sizes are word-count estimates). WP0. */
   longTokens?: Record<string, number>;
+}
+
+export interface QualityFidelitySkip {
+  status: "unsupported" | "timeout" | "busy" | "unavailable";
+  reason: string;
 }
 
 export interface QualityRunWarning {

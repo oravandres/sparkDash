@@ -50,7 +50,8 @@
   "history": {
     "date": "日期", "model": "模型", "result": "结果", "actions": "操作",
     "open": "打开", "view": "查看", "comparing": "正在比较", "compare": "比较",
-    "delete": "删除", "deleteTitle": "从历史记录中移除此运行", "peakAt": "峰值位于", "streamAtOne": "/流，位于 ×1", "startContext": "起始上下文", "bestAt": "最佳位于", "category": "个类别", "categories": "个类别", "retrySubset": "重试子集"
+    "delete": "删除", "deleteTitle": "从历史记录中移除此运行", "peakAt": "峰值位于", "streamAtOne": "/流，位于 ×1", "startContext": "起始上下文", "bestAt": "最佳位于", "category": "个类别", "categories": "个类别", "retrySubset": "重试子集",
+    "profileBounded": "限额思考", "profileStandard": "标准", "profileFidelityOnly": "仅保真度"
   },
   "dialog": {
     "model": "模型", "running": "运行中", "completedLevels": "已完成级别", "load": "负载", "aggregate": "聚合", "stream": "单流",
@@ -175,6 +176,7 @@
       "positionsAligned": "位置已对齐",
       "exactMode": "精确模式",
       "concurrency": "并发数",
+      "thinkingProfile": "思考策略",
       "suiteScoring": "测试集 / 评分版本",
       "longTokens": "实测长提示词 Token 数"
     },
@@ -183,6 +185,16 @@
     "runLabel": "运行标签", "runLabelPlaceholder": "例如 fp4 KV", "progressAria": "质量基准测试进度", "compareWith": "与以下运行比较", "pickRun": "— 选择之前的运行 —", "noSharedItems": "这些运行之间没有共同项目。",
     "show": "显示", "historyScope": "历史范围", "allPorts": "所有端口", "label": "标签", "run": "运行质量基准测试", "category":"类别", "score":"得分", "notes":"备注", "overall":"总分", "thisRun":"本次运行", "otherRun":"另一运行", "sameScore":"得分相同", "vsOther":"与另一运行比较", "meanScores":"{{categories}} 个类别的平均得分 · {{items}} 项", "scoreByCategory":"按类别得分", "runA":"运行 A", "runB":"运行 B", "items":"项", "disagreements":"两次运行结果不同的项目", "of":"共", "aOnly":"仅 A {{count}}", "bOnly":"仅 B {{count}}", "sameItems":"两次运行通过和失败的项目完全相同。", "item":"项目", "runADetail":"运行 A 详情", "perItem":"逐项结果（{{count}}）", "id":"编号", "ok":"结果", "reply":"回复", "cancelRun":"取消运行", "selectCategories":"选择类别", "suiteHint":"固定随机种子套件，温度为 0；每次运行的项目相同，因此可逐项配对比较。", "thinkingOn":"开启思考", "howTitle":"{{category}}：工作原理", "measures":"测试内容", "sends":"发送内容", "scored":"评分方式", "settings":"设置和成本", "example":"示例（实际提示词的形式）", "aboutRequests":"约 {{count}} 个请求", "skippedLong":"跳过超出模型上下文的长尺寸：{{sizes}}", "legend":"得分 — 通过的项目。p — 仅一方答对的项目采用精确 McNemar 检验；p ≥ 0.05 表示差异处于噪声范围。请求错误或超时的项目、在作答前被 max_tokens 截断的回复，以及参考答案存疑的项目均不计分，也不参与比较。* — 受预算限制：部分回复被截断，得分仅覆盖完整作答的项目。", "budgetLimited":"受预算限制", "budgetLimitedTitle":"部分回复在作答前达到 max_tokens — 此得分仅覆盖完整作答的回复，并非该预算下的干净测量", "errorTitle":"请求错误 — 不计分", "truncatedTitle":"在作答前被 max_tokens 截断 — 不计分", "disputedTitle":"参考答案存疑 — 仅展示，不计分", "fullReply":"完整回复", "emptyBody":"选择要评分的类别，为运行添加标签（例如量化或 KV 缓存格式）后运行。套件固定且有随机种子，因此任意两次运行都可逐项比较。", "port":"端口 {{port}}", "deleteTitle":"从历史记录中删除此运行，保留其他运行", "deleteRun":"删除运行",
     "boundedThinking":"限额思考",
+    "thinkingProfile":"思考策略",
+    "profileBounded":"限额思考",
+    "profileBoundedRecommended":"限额思考（推荐）",
+    "profileStandard":"标准",
+    "profileFidelityOnly":"仅保真度",
+    "profileFidelityOnlyDetail":"不适用（仅计算提示词对数概率）",
+    "profileFidelityOnlyHint":"保真度仅对提示词对数概率评分，不进行文本生成或思考。",
+    "boundedSelectedHint":"在 ds41-fast（上下文 ≥ 64k）上推荐启用：为问答、分词器、指令遵循和 MMLU 启用限额思考，并在 MMLU-Pro 和 MATH-500 无答案截断时预留直接作答额度。不可与标准运行直接比较。",
+    "standardSelectedHint":"标准套件思考策略（问答、分词器、指令遵循和 MMLU 关闭思考；不设直接作答预留）。可与历史标准运行直接比较。",
+    "standardOnlyHint":"标准套件思考策略。限额思考需要本地 ds41-fast 且上下文不少于 64k。",
     "boundedHint":"实验功能。在问答、字符、指令和 MMLU 中启用思考。这些类别以及 MATH 和 MMLU-Pro 会预留部分输出额度，思考用尽额度却没有作答时直接回答一次。",
     "boundedOptInHint":"默认关闭以保持常规运行可比性。在 ds41-fast 上开启后，将在问答、分词器、指令遵循和 MMLU 中启用限额思考，并在 MMLU-Pro 与 MATH-500 出现无答案截断时预留直接作答额度。",
     "usedReserve":"已使用直接回答的预留额度（{{n}} 个词元）",
@@ -213,10 +225,12 @@
     "noisePassRepeat":"并发 {{concurrency}} 重复", "noisePassSerial":"串行轮次（并发 1）", "noisePass":"轮次", "noiseFlipped":"翻转", "noiseIdentical":"相同回复",
     "noiseSummary":"运行间噪声 {{repeat}} · 批处理影响 {{batch}}", "noiseRepeatOnly":"运行间噪声 {{repeat}}",
     "engine":"引擎", "engineUnknown":"引擎记录不可用", "fidelityYes":"提示词对数概率：支持，K ≤ {{cap}}", "fidelityYesActualOnly":"提示词对数概率：仅实际 Token（K = 0）", "fidelityNo":"提示词对数概率：不支持 — {{reason}}",
+    "fidelityTimedOut":"提示词对数概率：超时（{{reason}}）", "fidelityBusy":"提示词对数概率：繁忙（{{reason}}）", "fidelityUnavailable":"提示词对数概率：不可用（{{reason}}）",
+    "fidelityTimeoutReason":"探测超时", "fidelityBusyReason":"引擎持续繁忙", "fidelityUnavailableReason":"探测不可用",
     "engineDetails":"引擎记录", "reasoningTok":"{{count}} 推理 token", "reasoningTail":"推理（结尾）", "longMeasured":"实测提示词 token 数：{{list}}",
     "coverage":"覆盖率", "coverageTitle":"计分数 ÷ 总数 — 得分所依据的类别占比。预算内 — 通过数 ÷ 全部已运行项目，被截断的回复计为未通过", "budgeted":"预算内", "ci":"95% 置信区间",
     "fidelityHead":"保真度", "fidelityNll":"每 token NLL", "fidelityPpl":"困惑度", "fidelityBpb":"每字节比特", "fidelityTokens":"{{docs}} 篇文档共 {{count}} 个 token · top-{{k}}", "fidelityTokensActualOnly":"{{docs}} 篇文档共 {{count}} 个 token · 仅实际 token（无 Top-K）", "fidelityUnavailableTopK":"不可用（无 Top-K）", "fidelityActualOnlyHint":"该引擎仅对实测提示词 token 评分（K = 0，无 Top-K 候选项）。NLL、困惑度、每字节比特和配对 ΔNLL 准确可用。Top-K 对比指标（以及未返回排名时的 Top-1 命中率）不可用。",
-    "fidelityUnsupported":"已跳过保真度：{{reason}}", "fidelityDoc":"文档", "fidelityDNll":"相对参考的 ΔNLL", "fidelityAgree":"Top-1 一致率", "fidelityTail":"尾部损失", "fidelityDiv":"截断散度（诊断用）",
+    "fidelityUnsupported":"已跳过保真度：{{reason}}", "fidelitySkippedTimeout":"已跳过保真度（探测超时）：{{reason}}", "fidelitySkippedBusy":"已跳过保真度（引擎繁忙）：{{reason}}", "fidelitySkippedUnavailable":"已跳过保真度（探测不可用）：{{reason}}", "fidelityDoc":"文档", "fidelityDNll":"相对参考的 ΔNLL", "fidelityAgree":"Top-1 一致率", "fidelityTail":"尾部损失", "fidelityDiv":"截断散度（诊断用）",
     "fidelityCompareHint":"ΔNLL = 本次运行 − 另一运行（每 token），为正表示本次更差；95% 区间按文档计算。尾部损失 — 另一运行最可能的 token 落在本次 top-K 之外的频率。散度在共享 top-K 加一个“其他”桶上计算：仅为粗略诊断，并非 KL。",
     "fidelityCompareActualOnlyHint":"ΔNLL = 本次运行 − 另一运行（每 token），为正表示本次更差，95% 区间按文档计算。由于至少一次运行仅对实测提示词 token 评分（K = 0，无 Top-K 候选项），Top-1 一致率、尾部损失和截断散度不可用。",
     "fidelityMismatch":"{{count}} 篇文档的分词不同，未配对", "fidelityNoCompare":"无法进行保真度比较：{{reason}}", "fidelityLoading":"正在逐 token 比较…",

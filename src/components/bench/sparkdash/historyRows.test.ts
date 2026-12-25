@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DecodeBenchJob, PrefillBenchJob, QualityBenchJob } from "../../../api/types";
-import { decodeHistoryRow, prefillHistoryRow, qualityHistoryRow } from "./historyRows";
+import { decodeHistoryRow, prefillHistoryRow, qualityHistoryRow, qualityThinkingProfile } from "./historyRows";
 
 const level = (concurrency: number, agg: number, mean: number) =>
   ({
@@ -84,5 +84,26 @@ describe("history rows", () => {
     const partial = { ...job, config: { label: "qa only", modelId: "m", categories: ["qa"] } } as unknown as QualityBenchJob;
     expect(qualityHistoryRow(partial).headline).toBe("—");
     expect(qualityHistoryRow(partial).detail).toBe("2 categories · suite v1 · scoring v1");
+  });
+
+  it("quality history rows distinguish Bounded thinking, Standard (incl. legacy) and Fidelity-only", () => {
+    const base = {
+      benchId: "q1",
+      startedAt: 1,
+      status: "completed",
+      config: { label: "run", modelId: "m", profile: "full", suiteVersion: 2, scoringVersion: 7, categories: ["qa", "mmlupro"] },
+      results: { overallPct: 90, categories: { qa: {}, mmlupro: {} } },
+    } as unknown as QualityBenchJob;
+    expect(qualityHistoryRow(base)).toMatchObject({ badge: "Standard", badgeTone: undefined });
+    expect(qualityHistoryRow({ ...base, config: { ...base.config, boundedThinking: true } })).toMatchObject({ badge: "Bounded thinking", badgeTone: "acc" });
+    const fidOnly = {
+      ...base,
+      config: { ...base.config, profile: "fidelity", categories: ["fidelity"] },
+      results: { overallPct: null, categories: { fidelity: {} } },
+    } as unknown as QualityBenchJob;
+    expect(qualityHistoryRow(fidOnly)).toMatchObject({ badge: "Fidelity only", badgeTone: "info" });
+    expect(qualityThinkingProfile({ config: { boundedThinking: true, categories: ["fidelity"] } })).toBe("fidelity-only");
+    expect(qualityThinkingProfile({ config: { boundedThinking: true, categories: ["qa", "fidelity"] } })).toBe("bounded");
+    expect(qualityThinkingProfile({ config: { categories: ["qa"] } })).toBe("standard");
   });
 });
