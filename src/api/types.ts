@@ -2334,12 +2334,23 @@ export interface DecodeBenchDefaults {
   maxContextTokens?: number;
 }
 
+export interface BenchRunnerStatus {
+  mode: "remote";
+  id: string;
+  connected: boolean;
+  stale: boolean;
+  error: string | null;
+  lastSyncAt: number | null;
+  displayPort?: number;
+}
+
 export interface DecodeBenchListResponse {
   active: DecodeBenchJob | null;
   /** Most recent finished job (optionally for a given port) */
   last: DecodeBenchJob | null;
   history: DecodeBenchJob[];
   defaults: DecodeBenchDefaults;
+  runner?: BenchRunnerStatus;
 }
 
 export interface StartDecodeBenchRequest {
@@ -2445,6 +2456,7 @@ export interface PrefillBenchListResponse {
   last: PrefillBenchJob | null;
   history: PrefillBenchJob[];
   defaults: PrefillBenchDefaults;
+  runner?: BenchRunnerStatus;
 }
 
 export interface StartPrefillBenchRequest {
@@ -2876,6 +2888,7 @@ export interface QualityBenchListResponse {
   /** Newest first, last 30 runs; summaries only (no per-item rows). */
   history: QualityBenchJob[];
   defaults: QualityBenchDefaults;
+  runner?: BenchRunnerStatus;
 }
 
 export interface StartQualityBenchRequest {

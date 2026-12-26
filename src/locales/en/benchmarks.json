@@ -58,7 +58,10 @@
     "loadingLast": "Loading last results…", "cancelRun": "Cancel run", "starting": "Starting…", "run": "Run benchmark", "progress": "Progress", "results": "Results",
     "clearTitle": "Clear saved results for this port", "clearHistory": "Clear history", "noRuns": "No runs yet", "history": "History · {{count}}",
     "closeDialog": "Close dialog", "close": "Close", "cancel": "Cancel", "clear": "Clear", "done": "Done", "runAgain": "Run again", "customExample": "Custom, e.g. 100k",
-    "paused": "Paused"
+    "paused": "Paused",
+    "runnerConnected": "Remote runner: {{id}}",
+    "runnerStale": "Remote runner {{id}} reconnected — refreshing mirrored data",
+    "runnerDisconnected": "Runner {{id}} disconnected — active jobs continue on the host and will reattach on reconnect"
   },
   "decode": {
     "title": "Decode benchmark", "modelHint": "Select which model the benchmark targets.", "noModels": "No models are currently served by this target.",

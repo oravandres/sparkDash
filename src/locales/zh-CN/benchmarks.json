@@ -58,7 +58,10 @@
     "loadingLast": "正在加载上次结果…", "cancelRun": "取消运行", "starting": "正在开始…", "run": "运行基准测试", "progress": "进度", "results": "结果",
     "clearTitle": "清除此端口已保存的结果", "clearHistory": "清除历史", "noRuns": "尚无运行", "history": "历史记录 · {{count}}",
     "closeDialog": "关闭对话框", "close": "关闭", "cancel": "取消", "clear": "清除", "done": "完成", "runAgain": "再次运行", "customExample": "自定义，例如 100k",
-    "paused": "已暂停"
+    "paused": "已暂停",
+    "runnerConnected": "远程运行器：{{id}}",
+    "runnerStale": "远程运行器 {{id}} 已重连 — 正在刷新镜像数据",
+    "runnerDisconnected": "运行器 {{id}} 已断开 — 进行中的任务会继续在主机上运行，重连后自动恢复"
   },
   "decode": {
     "title": "解码基准测试", "modelHint": "选择基准测试目标模型。", "noModels": "此目标当前没有提供服务的模型。",
