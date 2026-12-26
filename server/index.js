@@ -57,6 +57,8 @@ import {
   QUALITY_BENCH_DEFAULTS,
   normalizeQualityOptions,
 } from "./collectors/QualityBench.js";
+import { compareFidelity } from "./collectors/qualityFidelity.js";
+import { createRemoteBenchFromEnv } from "./remoteBench.js";
 import { showcaseManager } from "./collectors/ShowcaseManager.js";
 import { InferenceActivityStore } from "./collectors/InferenceActivity.js";
 import { llmProbeHost } from "./collectors/llmHost.js";
@@ -290,20 +292,18 @@ const allowGlobalDestructive = createRateLimiter(30, 60_000);
 /** Anti double-submit only; per-Spark mutex + MAX_ACTIVE_BENCH_JOBS cap load. */
 const benchCooldown = createRateLimiter(1, 3_000);
 
-/** Running decode + prefill + quality jobs across all Sparks. */
+/** Running decode + prefill + quality jobs across all Sparks (local + remote runner). */
 function activeBenchJobCount() {
   return (
     decodeBenchManager.activeCount() +
     prefillBenchManager.activeCount() +
-    qualityBenchManager.activeCount()
+    qualityBenchManager.activeCount() +
+    remoteBench.activeCount()
   );
 }
 
-/** Consume bench-start quota only when every limiter would allow it. */
-function consumeBenchStartQuota(req, res) {
-  // Re-check the global cap here: routes check it up front, then await DNS /
-  // target resolution, so two concurrent requests could both have passed. This
-  // runs synchronously right before the manager's start(), closing that window.
+/** Dry-run check of global cap and rate limiters without consuming quota. */
+function checkBenchStartQuota(req, res) {
   if (activeBenchJobCount() >= MAX_ACTIVE_BENCH_JOBS) {
     res.status(429).json({ error: `Global active benchmark cap (${MAX_ACTIVE_BENCH_JOBS}) reached; wait for a job to finish` });
     return false;
@@ -322,9 +322,24 @@ function consumeBenchStartQuota(req, res) {
     rejectLimited(res, "Too many requests; try again shortly");
     return false;
   }
+  return true;
+}
+
+function recordBenchStartQuota(req) {
+  const key = principalKey(req);
+  const ip = clientKey(req);
   allowBench(key);
   benchCooldown(key);
   allowGlobalDestructive(ip);
+}
+
+/** Consume bench-start quota only when every limiter would allow it. */
+function consumeBenchStartQuota(req, res) {
+  // Re-check the global cap here: routes check it up front, then await DNS /
+  // target resolution, so two concurrent requests could both have passed. This
+  // runs synchronously right before the manager's start(), closing that window.
+  if (!checkBenchStartQuota(req, res)) return false;
+  recordBenchStartQuota(req);
   return true;
 }
 
@@ -376,13 +391,19 @@ function recordEvent(event) {
   }
 }
 
-for (const [mgr] of [[decodeBenchManager], [prefillBenchManager], [qualityBenchManager]]) {
-  mgr.setEventSink((kind, job) => {
-    const name = registry.getSpark(job.sparkId)?.name || job.sparkId;
-    const ev = benchEvent(kind, job, name);
-    if (ev) recordEvent({ ...ev, sparkId: job.sparkId, sparkName: name });
-  });
+function emitBenchEvent(kind, job) {
+  const name = registry.getSpark(job.sparkId)?.name || job.sparkId;
+  const ev = benchEvent(kind, job, name);
+  if (ev) recordEvent({ ...ev, sparkId: job.sparkId, sparkName: name });
 }
+
+for (const [mgr] of [[decodeBenchManager], [prefillBenchManager], [qualityBenchManager]]) {
+  mgr.setEventSink(emitBenchEvent);
+}
+
+// Opt-in remote benchmark runner (UDS forwarded from a ring head such as Sparky).
+// Inert when SPARKDASH_BENCH_SOCKET and SPARKDASH_BENCH_ID are unset; fails fast if only one is set.
+const remoteBench = createRemoteBenchFromEnv({ onEvent: emitBenchEvent });
 
 // ─── User-registered LLM launchers (start.sh / stop.sh) ──
 const launcherStore = new LauncherStore({
@@ -447,6 +468,7 @@ function llmStreamSampleBlocked(sparkId) {
     decodeBenchManager.getActive(sparkId) ||
     prefillBenchManager.getActive(sparkId) ||
     qualityBenchManager.getActive(sparkId) ||
+    remoteBench.isUnitBusy(sparkId) ||
     showcaseManager.getActive(sparkId) ||
     launcherManager.activeJob(sparkId)
   );
@@ -478,7 +500,9 @@ function startMonitor(spark) {
     // decode from its own tiny streamed completion, never while a bench, showcase
     // or model launch owns the unit.
     llmProbeOptions: () => ({
-      liveDecodeTps: (port) => decodeBenchManager.getLiveDecodeTps(spark.id, port)
+      liveDecodeTps: (port) => (remoteBench.handles(spark.id)
+        ? remoteBench.getLiveDecodeTps(spark.id, port)
+        : decodeBenchManager.getLiveDecodeTps(spark.id, port))
         ?? showcaseManager.getLiveDecodeTps(spark.id, port),
       streamSampleEnabled: () => getSettings().llmStreamSample === true,
       streamSampleBlocked: () => llmStreamSampleBlocked(spark.id),
@@ -1617,6 +1641,70 @@ app.get("/api/sparks/:id/llm/insights", (req, res) => {
   });
 });
 
+/** Validate target fields for a remote-runner unit (no custom host, TLS, or client API key). */
+function validateRemoteBenchTarget(configuredPorts, body) {
+  if (body?.host != null && String(body.host).trim() !== "") {
+    throw Object.assign(new Error("Custom remote benchmark hosts are not supported on a remote-runner unit"), { status: 400 });
+  }
+  if (body?.tls === true || body?.tls === "true") {
+    throw Object.assign(new Error("Custom TLS targets are not supported on a remote-runner unit"), { status: 400 });
+  }
+  if (body?.apiKey != null && String(body.apiKey).trim() !== "") {
+    throw Object.assign(new Error("Client-supplied API keys are not supported on a remote-runner unit"), { status: 400 });
+  }
+  const port = body?.port != null ? Number(body.port) : configuredPorts[0];
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw Object.assign(new Error("Invalid port"), { status: 400 });
+  }
+  if (!configuredPorts.includes(port)) {
+    throw Object.assign(new Error("port is not configured for this Spark"), { status: 400 });
+  }
+  return { port, host: null, tls: false, custom: false, apiKey: null, resolveTarget: null };
+}
+
+function sendRemote(res, out) {
+  return res.status(out.status).json(out.json);
+}
+
+function parseOptionalPort(raw) {
+  if (raw == null || raw === "") return null;
+  const n = parseInt(String(raw), 10);
+  return Number.isInteger(n) ? n : null;
+}
+
+/** For local units, settle cold-connect remote state before enforcing the global active cap. */
+async function checkLocalBenchCap(res) {
+  if (remoteBench.enabled && !remoteBench.hasKnownState()) await remoteBench.awaitInitialSync();
+  if (activeBenchJobCount() >= MAX_ACTIVE_BENCH_JOBS) {
+    res.status(429).json({ error: `Global active benchmark cap (${MAX_ACTIVE_BENCH_JOBS}) reached; wait for a job to finish` });
+    return false;
+  }
+  return true;
+}
+
+/** Serialize remote start on Blade: check showcase + live runner idle (503/409) under lock before quota, record quota on 202. */
+async function runRemoteBenchStart(sparkId, req, res, callRunner) {
+  let quotaRejected = false;
+  const out = await remoteBench.withStartLock(async () => {
+    if (showcaseManager.getActive(sparkId)) {
+      return { status: 409, json: { error: "A prompt showcase is already running for this Spark" } };
+    }
+    const idle = await remoteBench.checkUnitIdle();
+    if (!idle.ok) {
+      return { status: idle.status, json: { error: idle.error, ...(idle.code ? { code: idle.code } : {}) } };
+    }
+    if (!checkBenchStartQuota(req, res)) {
+      quotaRejected = true;
+      return null;
+    }
+    const result = await callRunner();
+    if (result.status === 202) recordBenchStartQuota(req);
+    return result;
+  });
+  if (quotaRejected || !out) return;
+  return sendRemote(res, out);
+}
+
 /**
  * Decode throughput benchmark (streaming, post-first-token tok/s).
  *
@@ -1625,11 +1713,10 @@ app.get("/api/sparks/:id/llm/insights", (req, res) => {
  * Returns immediately with a bench job; poll GET for progress/results.
  */
 app.post("/api/sparks/:id/llm/bench", async (req, res) => {
-  if (activeBenchJobCount() >= MAX_ACTIVE_BENCH_JOBS) {
-    return res.status(429).json({ error: `Global active benchmark cap (${MAX_ACTIVE_BENCH_JOBS}) reached; wait for a job to finish` });
-  }
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  const isRemote = remoteBench.handles(spark.id);
+  if (!isRemote && !(await checkLocalBenchCap(res))) return;
   if (spark.workerNode) {
     return res.status(400).json({ error: "Worker nodes do not expose a local LLM API" });
   }
@@ -1639,10 +1726,10 @@ app.post("/api/sparks/:id/llm/bench", async (req, res) => {
   if (showcaseManager.getActive(spark.id)) {
     return res.status(409).json({ error: "A prompt showcase is already running for this Spark" });
   }
-  if (prefillBenchManager.getActive(spark.id)) {
+  if (!isRemote && prefillBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "A prefill benchmark is already running for this Spark" });
   }
-  if (qualityBenchManager.getActive(spark.id)) {
+  if (!isRemote && qualityBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "A quality benchmark is already running for this Spark" });
   }
 
@@ -1653,7 +1740,9 @@ app.post("/api/sparks/:id/llm/bench", async (req, res) => {
 
   let target;
   try {
-    target = await benchHttpTarget(spark, ports, req.body || {});
+    target = isRemote
+      ? validateRemoteBenchTarget(ports, req.body || {})
+      : await benchHttpTarget(spark, ports, req.body || {});
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message });
   }
@@ -1697,6 +1786,25 @@ app.post("/api/sparks/:id/llm/bench", async (req, res) => {
         error: `${formatContextSize(contextTokens)} of context plus ${maxTokens} reply tokens does not fit the model context (${contextLength.toLocaleString()} tokens)`,
       });
     }
+  }
+
+  if (isRemote) {
+    const benchDebug = Boolean(getSettings().benchDebugTraces);
+    return runRemoteBenchStart(spark.id, req, res, () =>
+      remoteBench.decodeStart({
+        port,
+        modelId,
+        backend,
+        contextLength,
+        concurrencies: req.body?.concurrencies,
+        maxTokens: req.body?.maxTokens,
+        promptType: req.body?.promptType,
+        temperature: req.body?.temperature,
+        thinking: req.body?.thinking,
+        contextTokens: req.body?.contextTokens,
+        debug: benchDebug,
+      })
+    );
   }
 
   try {
@@ -1761,9 +1869,10 @@ app.post("/api/sparks/:id/llm/bench", async (req, res) => {
   }
 });
 
-app.get("/api/sparks/:id/llm/bench", (req, res) => {
+app.get("/api/sparks/:id/llm/bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.decodeList(parseOptionalPort(req.query.port)));
   const active = decodeBenchManager.getActive(spark.id);
   const history = decodeBenchManager.getHistory(spark.id);
   const portRaw = req.query.port;
@@ -1784,9 +1893,10 @@ app.get("/api/sparks/:id/llm/bench", (req, res) => {
 });
 
 /** Clear finished bench history for a Spark (optional ?port=). Does not cancel a running job. */
-app.delete("/api/sparks/:id/llm/bench", (req, res) => {
+app.delete("/api/sparks/:id/llm/bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.decodeClear(parseOptionalPort(req.query.port ?? req.body?.port)));
   if (decodeBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "Cannot clear history while a benchmark is running" });
   }
@@ -1802,9 +1912,10 @@ app.delete("/api/sparks/:id/llm/bench", (req, res) => {
   res.json({ success: true });
 });
 
-app.get("/api/sparks/:id/llm/bench/:benchId", (req, res) => {
+app.get("/api/sparks/:id/llm/bench/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.decodeGet(req.params.benchId));
   const job = decodeBenchManager.getJob(req.params.benchId);
   if (!job || job.sparkId !== spark.id) {
     return res.status(404).json({ error: "Benchmark not found" });
@@ -1812,9 +1923,10 @@ app.get("/api/sparks/:id/llm/bench/:benchId", (req, res) => {
   res.json(job); // already public shape from manager
 });
 
-app.delete("/api/sparks/:id/llm/bench/:benchId", (req, res) => {
+app.delete("/api/sparks/:id/llm/bench/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.decodeCancel(req.params.benchId));
   const job = decodeBenchManager.cancel(spark.id, req.params.benchId);
   if (!job) return res.status(404).json({ error: "Benchmark not found" });
   res.json(job);
@@ -1827,11 +1939,10 @@ app.delete("/api/sparks/:id/llm/bench/:benchId", (req, res) => {
  * Returns 202 job; poll GET for progress/results.
  */
 app.post("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
-  if (activeBenchJobCount() >= MAX_ACTIVE_BENCH_JOBS) {
-    return res.status(429).json({ error: `Global active benchmark cap (${MAX_ACTIVE_BENCH_JOBS}) reached; wait for a job to finish` });
-  }
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  const isRemote = remoteBench.handles(spark.id);
+  if (!isRemote && !(await checkLocalBenchCap(res))) return;
   if (spark.workerNode) {
     return res.status(400).json({ error: "Worker nodes do not expose a local LLM API" });
   }
@@ -1841,10 +1952,10 @@ app.post("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
   if (showcaseManager.getActive(spark.id)) {
     return res.status(409).json({ error: "A prompt showcase is already running for this Spark" });
   }
-  if (decodeBenchManager.getActive(spark.id)) {
+  if (!isRemote && decodeBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "A decode benchmark is already running for this Spark" });
   }
-  if (qualityBenchManager.getActive(spark.id)) {
+  if (!isRemote && qualityBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "A quality benchmark is already running for this Spark" });
   }
 
@@ -1855,7 +1966,9 @@ app.post("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
 
   let target;
   try {
-    target = await benchHttpTarget(spark, ports, req.body || {});
+    target = isRemote
+      ? validateRemoteBenchTarget(ports, req.body || {})
+      : await benchHttpTarget(spark, ports, req.body || {});
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message });
   }
@@ -1868,7 +1981,7 @@ app.post("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
 
   let contextLength = null;
   let modelId = req.body?.modelId || null;
-  if (!modelId && !target.custom && monitor) {
+  if (!target.custom && monitor) {
     const snap = monitor.snapshot();
     const llmList = Array.isArray(snap?.metrics?.llm) ? snap.metrics.llm : [];
     const portIndex = ports.indexOf(port);
@@ -1876,8 +1989,19 @@ app.post("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
       (portIndex >= 0 ? llmList[portIndex] : null) ||
       llmList.find((m) => m?.available) ||
       llmList[0];
-    modelId = llm?.modelId || null;
+    if (!modelId) modelId = llm?.modelId || null;
     contextLength = Number(llm?.contextLength) > 0 ? Number(llm.contextLength) : null;
+  }
+
+  if (isRemote) {
+    return runRemoteBenchStart(spark.id, req, res, () =>
+      remoteBench.prefillStart({
+        port,
+        modelId,
+        contextLength,
+        contextSizes: req.body?.contextSizes,
+      })
+    );
   }
 
   try {
@@ -1901,9 +2025,10 @@ app.post("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
   }
 });
 
-app.get("/api/sparks/:id/llm/prefill-bench", (req, res) => {
+app.get("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.prefillList(parseOptionalPort(req.query.port)));
   const active = prefillBenchManager.getActive(spark.id);
   const history = prefillBenchManager.getHistory(spark.id);
   const portRaw = req.query.port;
@@ -1923,9 +2048,10 @@ app.get("/api/sparks/:id/llm/prefill-bench", (req, res) => {
   });
 });
 
-app.delete("/api/sparks/:id/llm/prefill-bench", (req, res) => {
+app.delete("/api/sparks/:id/llm/prefill-bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.prefillClear(parseOptionalPort(req.query.port ?? req.body?.port)));
   if (prefillBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "Cannot clear history while a benchmark is running" });
   }
@@ -1941,9 +2067,10 @@ app.delete("/api/sparks/:id/llm/prefill-bench", (req, res) => {
   res.json({ success: true });
 });
 
-app.get("/api/sparks/:id/llm/prefill-bench/:benchId", (req, res) => {
+app.get("/api/sparks/:id/llm/prefill-bench/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.prefillGet(req.params.benchId));
   const job = prefillBenchManager.getJob(req.params.benchId);
   if (!job || job.sparkId !== spark.id) {
     return res.status(404).json({ error: "Benchmark not found" });
@@ -1951,9 +2078,10 @@ app.get("/api/sparks/:id/llm/prefill-bench/:benchId", (req, res) => {
   res.json(job);
 });
 
-app.delete("/api/sparks/:id/llm/prefill-bench/:benchId", (req, res) => {
+app.delete("/api/sparks/:id/llm/prefill-bench/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.prefillCancel(req.params.benchId));
   const job = prefillBenchManager.cancel(spark.id, req.params.benchId);
   if (!job) return res.status(404).json({ error: "Benchmark not found" });
   res.json(job);
@@ -1983,11 +2111,11 @@ function qualityBenchAllowed(spark, res) {
     res.status(409).json({ error: "A prompt showcase is already running for this Spark" });
     return false;
   }
-  if (decodeBenchManager.getActive(spark.id)) {
+  if (!remoteBench.handles(spark.id) && decodeBenchManager.getActive(spark.id)) {
     res.status(409).json({ error: "A decode benchmark is already running for this Spark" });
     return false;
   }
-  if (prefillBenchManager.getActive(spark.id)) {
+  if (!remoteBench.handles(spark.id) && prefillBenchManager.getActive(spark.id)) {
     res.status(409).json({ error: "A prefill benchmark is already running for this Spark" });
     return false;
   }
@@ -2006,7 +2134,10 @@ async function qualityRunContext(spark, body) {
     ? spark.llmPorts
     : [resolveLlmPort(spark)];
 
-  const target = await benchHttpTarget(spark, ports, body);
+  const isRemote = remoteBench.handles(spark.id);
+  const target = isRemote
+    ? validateRemoteBenchTarget(ports, body)
+    : await benchHttpTarget(spark, ports, body);
   const port = target.port;
   // Model id + context length from the live probe; the job falls back to /v1/models.
   let modelId = body?.modelId || null;
@@ -2038,7 +2169,9 @@ async function qualityRunContext(spark, body) {
     const portIndex = ports.indexOf(port);
     const llm = (portIndex >= 0 ? llmList[portIndex] : null) || llmList.find((m) => m?.available) || llmList[0];
     const gpu = snap?.metrics?.gpu;
-    const decode = decodeBenchManager.getLast(spark.id, port);
+    const decode = isRemote
+      ? remoteBench.getLastDecode(spark.id, port)
+      : decodeBenchManager.getLast(spark.id, port);
     const waves = Array.isArray(decode?.results) ? decode.results : [];
     const single = waves.find((w) => Number(w?.concurrency) === 1);
     cost = {
@@ -2058,11 +2191,10 @@ async function qualityRunContext(spark, body) {
 }
 
 app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
-  if (activeBenchJobCount() >= MAX_ACTIVE_BENCH_JOBS) {
-    return res.status(429).json({ error: `Global active benchmark cap (${MAX_ACTIVE_BENCH_JOBS}) reached; wait for a job to finish` });
-  }
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  const isRemote = remoteBench.handles(spark.id);
+  if (!isRemote && !(await checkLocalBenchCap(res))) return;
   if (!qualityBenchAllowed(spark, res)) return;
   let options;
   try {
@@ -2073,7 +2205,7 @@ app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   if (!options.retryOf && !options.categories.length) {
     return res.status(400).json({ error: "Select at least one category" });
   }
-  if (options.retryOf && !qualityBenchManager.getHistory(spark.id).some((j) => j.benchId === options.retryOf)) {
+  if (!isRemote && options.retryOf && !qualityBenchManager.getHistory(spark.id).some((j) => j.benchId === options.retryOf)) {
     return res.status(404).json({ error: "Source benchmark not found" });
   }
   let ctx;
@@ -2083,6 +2215,20 @@ app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
     return res.status(err.status || 400).json({ error: err.message });
   }
   const { target, port, modelId, liveModelId, contextLength, backend, cost } = ctx;
+  if (isRemote) {
+    return runRemoteBenchStart(spark.id, req, res, () =>
+      remoteBench.qualityStart({
+        port,
+        modelId,
+        liveModelId,
+        contextLength,
+        backend,
+        unit: { id: spark.id, name: spark.name || spark.id },
+        cost,
+        ...options,
+      })
+    );
+  }
   const startArgs = {
     sparkId: spark.id, lanIp: llmProbeHost(spark), port, modelId, liveModelId, contextLength, backend,
     unit: { id: spark.id, name: spark.name || spark.id }, cost, ...options,
@@ -2097,7 +2243,7 @@ app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   }
 });
 
-app.get("/api/sparks/:id/llm/quality-bench", (req, res) => {
+app.get("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   const portRaw = req.query.port;
@@ -2117,6 +2263,9 @@ app.get("/api/sparks/:id/llm/quality-bench", (req, res) => {
     if (!Number.isInteger(hp)) return res.status(400).json({ error: "historyPort must be a port number or \"all\"" });
     historyPort = hp;
   }
+  if (remoteBench.handles(spark.id)) {
+    return sendRemote(res, await remoteBench.qualityList(p, hpRaw != null ? String(hpRaw) : null));
+  }
   res.json({
     active: qualityBenchManager.getActive(spark.id),
     last: qualityBenchManager.getLast(spark.id, p),
@@ -2125,9 +2274,10 @@ app.get("/api/sparks/:id/llm/quality-bench", (req, res) => {
   });
 });
 
-app.delete("/api/sparks/:id/llm/quality-bench", (req, res) => {
+app.delete("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.qualityClear(parseOptionalPort(req.query.port ?? req.body?.port)));
   if (qualityBenchManager.getActive(spark.id)) {
     return res.status(409).json({ error: "Cannot clear history while a benchmark is running" });
   }
@@ -2143,9 +2293,10 @@ app.delete("/api/sparks/:id/llm/quality-bench", (req, res) => {
   res.json({ success: true });
 });
 
-app.delete("/api/sparks/:id/llm/quality-bench/history/:benchId", (req, res) => {
+app.delete("/api/sparks/:id/llm/quality-bench/history/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.qualityDeleteRun(req.params.benchId));
   const result = qualityBenchManager.deleteRun(spark.id, req.params.benchId);
   if (!result.ok && result.reason === "running") {
     return res.status(409).json({ error: "Cancel the run before deleting it" });
@@ -2154,9 +2305,10 @@ app.delete("/api/sparks/:id/llm/quality-bench/history/:benchId", (req, res) => {
   res.json({ success: true });
 });
 
-app.get("/api/sparks/:id/llm/quality-bench/:benchId", (req, res) => {
+app.get("/api/sparks/:id/llm/quality-bench/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.qualityGet(req.params.benchId));
   const job = qualityBenchManager.getJob(req.params.benchId);
   if (!job || job.sparkId !== spark.id) {
     return res.status(404).json({ error: "Benchmark not found" });
@@ -2169,7 +2321,7 @@ app.get("/api/sparks/:id/llm/quality-bench/:benchId", (req, res) => {
  * route's run is the test (A). Paired ΔNLL with a document bootstrap interval, top-1 agreement,
  * tail loss and the truncated-support divergence, per document and overall.
  */
-app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", (req, res) => {
+app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   const withId = typeof req.query.with === "string" ? req.query.with : "";
@@ -2177,6 +2329,23 @@ app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", (req, res
   // WP4: the reference may sit on another unit (`withSpark`).
   const withSpark = typeof req.query.withSpark === "string" && req.query.withSpark ? req.query.withSpark : spark.id;
   if (withSpark !== spark.id && !registry.getSpark(withSpark)) return res.status(404).json({ error: "Reference unit not found" });
+  const aRemote = remoteBench.handles(spark.id);
+  const bRemote = remoteBench.handles(withSpark);
+  if (aRemote && bRemote) {
+    return sendRemote(res, await remoteBench.qualityFidelityCompare(req.params.benchId, withId));
+  }
+  if (aRemote || bRemote) {
+    const remoteId = aRemote ? req.params.benchId : withId;
+    const localId = aRemote ? withId : req.params.benchId;
+    const localSparkId = aRemote ? withSpark : spark.id;
+    const localJob = qualityBenchManager.getJob(localId);
+    if (!localJob || localJob.sparkId !== localSparkId) return res.status(404).json({ error: "Benchmark not found" });
+    const sideRes = await remoteBench.qualityFidelitySide(remoteId);
+    if (sideRes.status !== 200) return sendRemote(res, sideRes);
+    const localSide = qualityBenchManager.getFidelitySide(localId);
+    const out = compareFidelity(aRemote ? sideRes.json : localSide, bRemote ? sideRes.json : localSide);
+    return res.json({ a: req.params.benchId, b: withId, ...out });
+  }
   const out = qualityBenchManager.compareFidelityRuns(spark.id, req.params.benchId, withId, withSpark);
   if (!out) return res.status(404).json({ error: "Benchmark not found" });
   res.json(out);
@@ -2186,22 +2355,34 @@ app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", (req, res
  * WP4: every unit's saved quality runs (summaries, newest first) with the unit's name, and the
  * pinned reference run per model family. The dialog offers these as cross-unit compare targets.
  */
-app.get("/api/quality-bench/runs", (req, res) => {
+app.get("/api/quality-bench/runs", async (req, res) => {
   const names = new Map(registry.publicSparks.map((s) => [s.id, s.name || s.id]));
-  const runs = qualityBenchManager.getFleetSummaries().map((j) => ({
-    ...j,
-    unit: j.unit || { id: j.sparkId, name: names.get(j.sparkId) || j.sparkId },
-  }));
+  const localRuns = qualityBenchManager
+    .getFleetSummaries()
+    .filter((j) => !remoteBench.handles(j.sparkId));
+  const remoteRuns = remoteBench.enabled ? await remoteBench.getQualityFleetSummariesLive() : [];
+  const runs = [...localRuns, ...remoteRuns]
+    .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+    .map((j) => ({
+      ...j,
+      unit: j.unit || { id: j.sparkId, name: names.get(j.sparkId) || j.sparkId },
+    }));
   res.json({ runs, references: qualityBenchManager.getReferences() });
 });
 
 /** WP4: pin a saved run as the reference for its model family; comparisons default to it. */
-app.put("/api/quality-bench/reference", (req, res) => {
+app.put("/api/quality-bench/reference", async (req, res) => {
   const sparkId = typeof req.body?.sparkId === "string" ? req.body.sparkId : "";
   const benchId = typeof req.body?.benchId === "string" ? req.body.benchId : "";
   if (!sparkId || !benchId) return res.status(400).json({ error: "sparkId and benchId are required" });
   if (!registry.getSpark(sparkId)) return res.status(404).json({ error: "Spark not found" });
-  const out = qualityBenchManager.setReference(sparkId, benchId);
+  let knownJob = null;
+  if (remoteBench.handles(sparkId)) {
+    const r = await remoteBench.qualityGet(benchId);
+    if (r.status !== 200) return sendRemote(res, r);
+    knownJob = r.json;
+  }
+  const out = qualityBenchManager.setReference(sparkId, benchId, knownJob);
   if (!out.ok) {
     const status = out.reason === "missing" ? 404 : 409;
     const message = out.reason === "missing" ? "Benchmark not found" : out.reason === "running" ? "This run is still in flight" : out.reason === "retry" ? "Retry runs cannot be pinned as a model reference" : "The run has no model id to pin by";
@@ -2216,9 +2397,10 @@ app.delete("/api/quality-bench/reference/:key", (req, res) => {
   res.json({ ok: true, references: qualityBenchManager.getReferences() });
 });
 
-app.delete("/api/sparks/:id/llm/quality-bench/:benchId", (req, res) => {
+app.delete("/api/sparks/:id/llm/quality-bench/:benchId", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.qualityCancel(req.params.benchId));
   const job = qualityBenchManager.getJob(req.params.benchId);
   if (!job || job.sparkId !== spark.id) {
     return res.status(404).json({ error: "Benchmark not found" });
@@ -2238,9 +2420,10 @@ app.delete("/api/sparks/:id/llm/quality-bench/:benchId", (req, res) => {
  * flight finish and count, nothing new is sent until resume; the run keeps its unit slot and its
  * place. Both are idempotent; a finished run answers 409.
  */
-app.post("/api/sparks/:id/llm/quality-bench/:benchId/pause", (req, res) => {
+app.post("/api/sparks/:id/llm/quality-bench/:benchId/pause", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
+  if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.qualityPause(req.params.benchId));
   const job = qualityBenchManager.getJob(req.params.benchId);
   if (!job || job.sparkId !== spark.id) {
     return res.status(404).json({ error: "Benchmark not found" });
@@ -2259,11 +2442,20 @@ app.post("/api/sparks/:id/llm/quality-bench/:benchId/pause", (req, res) => {
 app.post("/api/sparks/:id/llm/quality-bench/:benchId/resume", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
-  const job = qualityBenchManager.getJob(req.params.benchId);
-  if (!job || job.sparkId !== spark.id) {
-    return res.status(404).json({ error: "Benchmark not found" });
+  const isRemote = remoteBench.handles(spark.id);
+  let job;
+  if (isRemote) {
+    const r = await remoteBench.qualityGet(req.params.benchId);
+    if (r.status !== 200) return sendRemote(res, r);
+    job = r.json;
+  } else {
+    job = qualityBenchManager.getJob(req.params.benchId);
+    if (!job || job.sparkId !== spark.id) {
+      return res.status(404).json({ error: "Benchmark not found" });
+    }
   }
   if (job.status === "running") {
+    if (isRemote) return sendRemote(res, await remoteBench.qualityResume(job.benchId, {}));
     return res.json(qualityBenchManager.resume(spark.id, req.params.benchId));
   }
   if (!job.resumable) {
@@ -2271,9 +2463,7 @@ app.post("/api/sparks/:id/llm/quality-bench/:benchId/resume", async (req, res) =
       error: job.status === "completed" ? "This run finished; nothing to resume" : "This run cannot be continued from its saved rows",
     });
   }
-  if (activeBenchJobCount() >= MAX_ACTIVE_BENCH_JOBS) {
-    return res.status(429).json({ error: `Global active benchmark cap (${MAX_ACTIVE_BENCH_JOBS}) reached; wait for a job to finish` });
-  }
+  if (!isRemote && !(await checkLocalBenchCap(res))) return;
   if (!qualityBenchAllowed(spark, res)) return;
   let ctx;
   try {
@@ -2284,6 +2474,20 @@ app.post("/api/sparks/:id/llm/quality-bench/:benchId/resume", async (req, res) =
     });
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message });
+  }
+  if (isRemote) {
+    if (job.config.retryOf && ctx.liveModelId && job.config.modelId && ctx.liveModelId !== job.config.modelId) {
+      return res.status(409).json({ error: "Served model does not match this retry run" });
+    }
+    return runRemoteBenchStart(spark.id, req, res, () =>
+      remoteBench.qualityResume(job.benchId, {
+        backend: ctx.backend,
+        modelId: ctx.liveModelId,
+        contextLength: ctx.contextLength,
+        unit: { id: spark.id, name: spark.name || spark.id },
+        cost: ctx.cost,
+      })
+    );
   }
   try {
     if (job.config.retryOf && !ctx.target.custom && ctx.liveModelId && job.config.modelId && ctx.liveModelId !== job.config.modelId) {
@@ -2313,7 +2517,7 @@ app.post("/api/sparks/:id/llm/quality-bench/:benchId/resume", async (req, res) =
  * Returns 202 { sessionId }; poll GET for deltas; DELETE :sessionId to cancel.
  * Finished runs are archived; GET collection lists history; DELETE collection clears it.
  */
-app.post("/api/sparks/:id/llm/showcase", (req, res) => {
+app.post("/api/sparks/:id/llm/showcase", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   if (spark.workerNode) {
@@ -2351,20 +2555,37 @@ app.post("/api/sparks/:id/llm/showcase", (req, res) => {
     modelId = llm?.modelId || null;
   }
 
-  try {
-    const result = showcaseManager.start({
-      sparkId: spark.id,
-      lanIp: llmProbeHost(spark),
-      port,
-      modelId,
-      maxTokens: req.body?.maxTokens,
-      temperature: req.body?.temperature,
-      thinking: req.body?.thinking,
-      promptType: req.body?.promptType,
-      prompts: req.body?.prompts,
-      apiKey: resolveLlmApiKey(spark, port),
+  const startShowcase = () => showcaseManager.start({
+    sparkId: spark.id,
+    lanIp: llmProbeHost(spark),
+    port,
+    modelId,
+    maxTokens: req.body?.maxTokens,
+    temperature: req.body?.temperature,
+    thinking: req.body?.thinking,
+    promptType: req.body?.promptType,
+    prompts: req.body?.prompts,
+    apiKey: resolveLlmApiKey(spark, port),
+  });
+
+  if (remoteBench.handles(spark.id)) {
+    // Serialize showcase admission with remote bench starts so neither can race while checking idle.
+    const out = await remoteBench.withStartLock(async () => {
+      if (showcaseManager.getActive(spark.id)) {
+        return { status: 409, json: { error: "A prompt showcase is already running for this Spark" } };
+      }
+      const idle = await remoteBench.checkUnitIdle();
+      if (!idle.ok) {
+        return { status: idle.status, json: { error: idle.error, ...(idle.code ? { code: idle.code } : {}) } };
+      }
+      try { return { status: 202, json: startShowcase() }; }
+      catch (err) { return { status: err.status || 500, json: { error: err.message } }; }
     });
-    res.status(202).json(result);
+    return sendRemote(res, out);
+  }
+
+  try {
+    res.status(202).json(startShowcase());
   } catch (err) {
     const status = err.status || 500;
     res.status(status).json({ error: err.message });
@@ -3049,6 +3270,7 @@ if (!startupPreflight.fatal) {
     fleetEnergyRuntime.start();
     powerMeters.start();
     llmTokenRuntime.start();
+    remoteBench.start();
   }
 } else {
   process.exitCode = 1;
@@ -3060,6 +3282,12 @@ async function shutdown(signal) {
   if (_shuttingDown) return;
   _shuttingDown = true;
   console.log(`[sparkDash] ${signal} received, shutting down…`);
+  try {
+    // Stop mirroring remote runner without interrupting its durable jobs.
+    remoteBench.stop();
+  } catch {
+    /* ignore */
+  }
   try {
     // Finalize in-flight benches before the process dies so clients polling
     // GET /llm/bench/:id do not hit "Benchmark not found" after --watch reload.

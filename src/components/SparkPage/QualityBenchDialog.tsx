@@ -19,6 +19,7 @@ import {
   startQualityBench,
 } from "../../api/client";
 import type {
+  BenchRunnerStatus,
   LlmBenchTarget,
   QualityBenchJob,
   QualityCategory,
@@ -29,6 +30,7 @@ import type {
 } from "../../api/types";
 import { useModalPresence } from "../../hooks/useModalPresence";
 import { BenchCopyButton } from "./BenchCopyButton";
+import { BenchRunnerNotice, isRunnerUnavailableError, markRunnerDisconnected } from "./BenchRunnerNotice";
 import { BenchSwitcher, type BenchKind } from "./BenchSwitcher";
 import { buildQualityShareCard } from "./benchShareCard";
 import { useQualityCategoryHints, useQualityCategoryLabels } from "./qualityCategoryLabels";
@@ -1506,6 +1508,10 @@ export function QualityBenchDialog({
   const [fidelityCmp, setFidelityCmp] = useState<QualityFidelityCompare | null>(null);
   const [retryReviewJobId, setRetryReviewJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [runner, setRunner] = useState<BenchRunnerStatus | null>(null);
+  const runnerRef = useRef<BenchRunnerStatus | null>(null);
+  const pollErrorRef = useRef(false);
+  runnerRef.current = runner;
   // Which category's "How it works" panel is open.
   const [infoFor, setInfoFor] = useState<QualityCategory | null>(null);
   const infoRef = useRef<HTMLDivElement | null>(null);
@@ -1570,7 +1576,10 @@ export function QualityBenchDialog({
 
   const refreshHistory = useCallback(() => {
     void listQualityBench(sparkId, benchPort, scopeRef.current)
-      .then((data) => applyHistory(data.history))
+      .then((data) => {
+        applyHistory(data.history);
+        setRunner(data.runner ?? null);
+      })
       .catch(() => {
         /* history is optional */
       });
@@ -1594,29 +1603,42 @@ export function QualityBenchDialog({
         void getQualityBench(sparkId, benchId)
           .then((j) => {
             setJob(j);
-            setError(null);
+            if (pollErrorRef.current) {
+              pollErrorRef.current = false;
+              setError(null);
+            }
+            const needsRefresh = Boolean(runnerRef.current && (!runnerRef.current.connected || runnerRef.current.stale));
             if (j.status !== "running") {
               stopPoll();
+              refreshHistory();
+            } else if (needsRefresh) {
               refreshHistory();
             }
           })
           .catch((err: Error) => {
+            if (isRunnerUnavailableError(err)) {
+              setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+              return;
+            }
             void listQualityBench(sparkId, benchPort, scopeRef.current)
               .then((data) => {
                 applyHistory(data.history);
+                setRunner(data.runner ?? null);
+                if (data.runner && !data.runner.connected) return;
                 if (data.active) {
                   setJob(data.active);
-                  setError(null);
+                  if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
                   if (data.active.benchId !== benchId) startPolling(data.active.benchId);
                   else if (data.active.status !== "running") stopPoll();
                   return;
                 }
                 if (data.last?.benchId === benchId) {
                   setJob(data.last);
-                  setError(null);
+                  if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
                   stopPoll();
                   return;
                 }
+                pollErrorRef.current = true;
                 setError(
                   err.message === "Benchmark not found"
                     ? "Benchmark interrupted — server restarted during the run"
@@ -1625,6 +1647,7 @@ export function QualityBenchDialog({
                 stopPoll();
               })
               .catch(() => {
+                pollErrorRef.current = true;
                 setError(err.message);
                 stopPoll();
               });
@@ -1642,10 +1665,12 @@ export function QualityBenchDialog({
     let cancelled = false;
     setLoadingLast(true);
     setError(null);
+    setRunner(null);
     void listQualityBench(sparkId, benchPort, scopeRef.current)
       .then((data) => {
         if (cancelled) return;
         applyHistory(data.history);
+        setRunner(data.runner ?? null);
         const current = data.active || data.last;
         if (current) {
           setJob(current);
@@ -1671,7 +1696,10 @@ export function QualityBenchDialog({
         }
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (cancelled) return;
+        if (isRunnerUnavailableError(err)) setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+        pollErrorRef.current = true;
+        setError(err.message);
       })
       .finally(() => {
         if (!cancelled) setLoadingLast(false);
@@ -1762,14 +1790,23 @@ export function QualityBenchDialog({
       void listQualityBench(sparkId, benchPort, scopeRef.current)
         .then((data) => {
           applyHistory(data.history);
+          setRunner(data.runner ?? null);
+          if (pollErrorRef.current && (!data.runner || (data.runner.connected && !data.runner.stale))) {
+            pollErrorRef.current = false;
+            setError(null);
+          }
           if (data.active?.status === "running" && pollRef.current == null && !startLockRef.current) {
             setJob(data.active);
             setCompareId("");
             startPolling(data.active.benchId);
           }
         })
-        .catch(() => {
-          /* next tick */
+        .catch((err: Error) => {
+          if (isRunnerUnavailableError(err)) {
+            setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+            pollErrorRef.current = true;
+            setError(err.message);
+          }
         });
     }, 5000);
     return () => clearInterval(t);
@@ -2371,6 +2408,8 @@ export function QualityBenchDialog({
       />
     ) : null;
 
+  const runnerNotice = <BenchRunnerNotice runner={runner} />;
+
   if (isPage) {
     return (
       <PageLayout
@@ -2383,6 +2422,7 @@ export function QualityBenchDialog({
         }
         runBar={null}
       >
+        {runnerNotice}
         {error && <p className="bench-sheet__error">{error}</p>}
         {isRunning && <PageCard title={t("dialog.progress")}>{progressNode}</PageCard>}
         {showResults && (
@@ -2483,6 +2523,8 @@ export function QualityBenchDialog({
           {loadingLast && !job && <p className="bench-sheet__hint">{t("dialog.loadingLast")}</p>}
 
           {configNode}
+
+          {runnerNotice}
 
           {error && <p className="bench-sheet__error">{error}</p>}
 

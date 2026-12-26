@@ -1318,6 +1318,8 @@ Copy `.env.example` to `.env` if needed:
 | `SSH_CONTROL_PERSIST_SECONDS` | `60` | Idle SSH transport persistence in seconds, capped at `3600`. Set to `0` to disable multiplexing. |
 | `SSH_CONNECT_TIMEOUT` | `5` | SSH handshake budget in seconds, clamped to 2–120. Raise it for a unit reached over a Tailscale DERP relay: with no direct path, each hop can spend 300–900 ms, so the 5 s default intermittently loses the handshake and the unit flaps online/offline. Docker compose passes it through; set it in `.env`. |
 | `MAX_ACTIVE_BENCH_JOBS` | `2` | Benchmarks (decode, prefill, quality) that may run at the same time across the whole fleet; each unit still runs one at a time. Clamped to 1–32. A start above the cap is refused with 429. Docker compose passes it through; set it in `.env`. |
+| `SPARKDASH_BENCH_SOCKET`, `SPARKDASH_BENCH_ID` | _(unset)_ | Opt-in remote benchmark runner on the dashboard: private Unix socket (e.g. SSH StreamLocal forward) and the single configured unit id routed to it. Both must be set together or startup fails closed; unrelated units keep running locally. |
+| `SPARKDASH_RUNNER_*` | _(runner only)_ | Standalone remote runner (`node server/benchRunner.js`): `SPARKDASH_RUNNER_SOCKET` (0600 UDS inside an owned 0700 dir), `SPARKDASH_RUNNER_DIR` (state dir), `SPARKDASH_RUNNER_ID`, `SPARKDASH_RUNNER_HOST`, `SPARKDASH_RUNNER_PORT`, optional `SPARKDASH_RUNNER_DISPLAY_PORT`. |
 | `FLEET_ENERGY_JSON_PATH` | `config/fleet-energy.json` | Rolling fleet-energy persistence path |
 | `FLEET_ENERGY_MONTHLY_JSON_PATH` | `config/fleet-energy-monthly.json` | Permanent monthly energy archive |
 | `POWER_METERS_CONFIG_PATH` | `config/power-meters.json` | Opt-in [power meters](./docs/POWER-METERS.md): the feature runs only when this file exists |

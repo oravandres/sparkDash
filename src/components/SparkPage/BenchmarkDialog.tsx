@@ -10,9 +10,10 @@ import {
   listDecodeBench,
   startDecodeBench,
 } from "../../api/client";
-import type { DecodeBenchJob, DecodeBenchPromptType, LlmBenchTarget } from "../../api/types";
+import type { BenchRunnerStatus, DecodeBenchJob, DecodeBenchPromptType, LlmBenchTarget } from "../../api/types";
 import { useModalPresence } from "../../hooks/useModalPresence";
 import { BenchCopyButton } from "./BenchCopyButton";
+import { BenchRunnerNotice, isRunnerUnavailableError, markRunnerDisconnected } from "./BenchRunnerNotice";
 import { BenchSwitcher, type BenchKind } from "./BenchSwitcher";
 import { XIcon } from "../ui/icons";
 import { buildDecodeShareCard, shareCardFileName } from "./benchShareCard";
@@ -244,9 +245,13 @@ export function BenchmarkDialog({
   const [contextDraft, setContextDraft] = useState("");
   const [job, setJob] = useState<DecodeBenchJob | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [runner, setRunner] = useState<BenchRunnerStatus | null>(null);
   const [starting, setStarting] = useState(false);
   const [loadingLast, setLoadingLast] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const runnerRef = useRef<BenchRunnerStatus | null>(null);
+  const pollErrorRef = useRef(false);
+  runnerRef.current = runner;
   const copyResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const benchPort = remoteTarget?.port ?? llmPort;
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
@@ -295,7 +300,10 @@ export function BenchmarkDialog({
 
   const refreshHistory = useCallback(() => {
     void listDecodeBench(sparkId, benchPort)
-      .then((data) => setHistory(data.history ?? []))
+      .then((data) => {
+        setHistory(data.history ?? []);
+        setRunner(data.runner ?? null);
+      })
       .catch(() => {
         /* history is optional */
       });
@@ -325,20 +333,32 @@ export function BenchmarkDialog({
         void getDecodeBench(sparkId, benchId)
           .then((j) => {
             setJob(j);
-            setError(null);
+            if (pollErrorRef.current) {
+              pollErrorRef.current = false;
+              setError(null);
+            }
+            const needsRefresh = Boolean(runnerRef.current && (!runnerRef.current.connected || runnerRef.current.stale));
             if (j.status !== "running") {
               stopPoll();
+              refreshHistory();
+            } else if (needsRefresh) {
               refreshHistory();
             }
           })
           .catch((err: Error) => {
+            if (isRunnerUnavailableError(err)) {
+              setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+              return;
+            }
             // Server --watch / restart can drop the in-memory job for a moment.
             // Recover via list, or show a clear interrupt message instead of a bare 404.
             void listDecodeBench(sparkId, benchPort)
               .then((data) => {
+                setRunner(data.runner ?? null);
+                if (data.runner && !data.runner.connected) return;
                 if (data.active) {
                   setJob(data.active);
-                  setError(null);
+                  if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
                   if (data.active.benchId !== benchId) {
                     startPolling(data.active.benchId);
                   } else if (data.active.status !== "running") {
@@ -351,10 +371,11 @@ export function BenchmarkDialog({
                   (data.last?.benchId === benchId ? data.last : null);
                 if (finished) {
                   setJob(finished);
-                  setError(null);
+                  if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
                   stopPoll();
                   return;
                 }
+                pollErrorRef.current = true;
                 setError(
                   err.message === "Benchmark not found"
                     ? "Benchmark interrupted — server restarted during the run"
@@ -363,6 +384,7 @@ export function BenchmarkDialog({
                 stopPoll();
               })
               .catch(() => {
+                pollErrorRef.current = true;
                 setError(
                   err.message === "Benchmark not found"
                     ? "Benchmark interrupted — server restarted during the run"
@@ -383,6 +405,7 @@ export function BenchmarkDialog({
       return;
     }
     setError(null);
+    setRunner(null);
     setJob(null);
     let cancelled = false;
     setLoadingLast(true);
@@ -390,6 +413,7 @@ export function BenchmarkDialog({
       .then((data) => {
         if (cancelled) return;
         setHistory(data.history ?? []);
+        setRunner(data.runner ?? null);
         if (data.active) {
           setJob(data.active);
           applyJobConfig(data.active);
@@ -405,7 +429,10 @@ export function BenchmarkDialog({
         }
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (cancelled) return;
+        if (isRunnerUnavailableError(err)) setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+        pollErrorRef.current = true;
+        setError(err.message);
       })
       .finally(() => {
         if (!cancelled) setLoadingLast(false);
@@ -446,14 +473,23 @@ export function BenchmarkDialog({
       void listDecodeBench(sparkId, benchPort)
         .then((data) => {
           setHistory(data.history ?? []);
+          setRunner(data.runner ?? null);
+          if (pollErrorRef.current && (!data.runner || (data.runner.connected && !data.runner.stale))) {
+            pollErrorRef.current = false;
+            setError(null);
+          }
           if (data.active?.status === "running" && pollRef.current == null && !startLockRef.current) {
             setJob(data.active);
             applyJobConfig(data.active);
             startPolling(data.active.benchId);
           }
         })
-        .catch(() => {
-          /* next tick */
+        .catch((err: Error) => {
+          if (isRunnerUnavailableError(err)) {
+            setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+            pollErrorRef.current = true;
+            setError(err.message);
+          }
         });
     }, 5000);
     return () => clearInterval(t);
@@ -886,6 +922,8 @@ export function BenchmarkDialog({
       />
     ) : null;
 
+  const runnerNotice = <BenchRunnerNotice runner={runner} />;
+
   if (isPage) {
     return (
       <PageLayout
@@ -912,6 +950,7 @@ export function BenchmarkDialog({
           )
         }
       >
+        {runnerNotice}
         {error && <p className="bench-sheet__error">{error}</p>}
         {isRunning && <PageCard title={t("dialog.progress")}>{progressNode}</PageCard>}
         {showResults && (
@@ -1008,6 +1047,8 @@ export function BenchmarkDialog({
           )}
 
           {configNode}
+
+          {runnerNotice}
 
           {error && <p className="bench-sheet__error">{error}</p>}
 

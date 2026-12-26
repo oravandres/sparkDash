@@ -1,6 +1,6 @@
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteQualityBenchRun, getQualityBench, getQualityFidelityCompare, listQualityBench, listQualityBenchFleet, pauseQualityBench, resumeQualityBench, startQualityBench } from "../../api/client";
+import { cancelQualityBench, deleteQualityBenchRun, getQualityBench, getQualityFidelityCompare, listQualityBench, listQualityBenchFleet, pauseQualityBench, resumeQualityBench, startQualityBench } from "../../api/client";
 import type { QualityBenchDefaults, QualityBenchJob } from "../../api/types";
 import { mcnemarExactP } from "../../shared/qualityBench.js";
 import { flush, render } from "../../testing/render";
@@ -876,5 +876,65 @@ describe("QualityBenchDialog", () => {
     expect(v404.container.querySelector(".q-fid__unsupported")?.textContent).toContain("Fidelity was skipped: HTTP 404");
     expect(qualityComparisonText(leg404, legTo)).toMatch(/prompt logprobs no[\s\S]*Fidelity skipped: HTTP 404/);
     await act(async () => v404.root.unmount());
+  });
+
+  it("shows remote runner disconnect/stale state, keeps request errors visible across reconnect, and reattaches", async () => {
+    vi.useFakeTimers();
+    try {
+      const running: QualityBenchJob = {
+        ...run("b-remote", "sparky-run", [true], "r"),
+        sparkId: "sparky",
+        status: "running",
+        completedAt: null,
+        progress: { currentCategory: "qa", categoryDone: 1, categoryTotal: 4, done: 1, total: 4, message: "Running…" },
+      };
+      const done: QualityBenchJob = { ...run("b-remote", "sparky-run", [true, true, true, true], "r"), sparkId: "sparky" };
+      const err503 = Object.assign(new Error("Remote benchmark runner for sparky is unavailable"), { status: 503, code: "RUNNER_UNAVAILABLE" });
+      vi.mocked(listQualityBench).mockReset()
+        .mockResolvedValueOnce({
+          active: running, last: null, history: [], defaults,
+          runner: { mode: "remote", id: "sparky", connected: true, stale: false, error: null, lastSyncAt: 1000 },
+        })
+        .mockResolvedValueOnce({
+          active: running, last: null, history: [], defaults,
+          runner: { mode: "remote", id: "sparky", connected: true, stale: true, error: null, lastSyncAt: 1000 },
+        })
+        .mockResolvedValue({
+          active: null, last: done, history: [done], defaults,
+          runner: { mode: "remote", id: "sparky", connected: true, stale: false, error: null, lastSyncAt: 2000 },
+        });
+      vi.mocked(getQualityBench).mockReset()
+        .mockRejectedValueOnce(err503)
+        .mockResolvedValueOnce(running)
+        .mockResolvedValueOnce(done);
+      vi.mocked(cancelQualityBench).mockReset().mockRejectedValueOnce(err503);
+
+      const { container, root } = render(
+        <QualityBenchDialog variant="page" sparkId="sparky" llmPort={18000} modelId="GLM-5.3-Flash" contextLength={32768} onClose={() => {}} />
+      );
+      await flush();
+      expect(container.textContent).toContain("Remote runner: sparky");
+
+      // Poll 1 hits 503 disconnect -> shows alert and keeps polling; user Cancel surfaces request error.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Runner sparky disconnected");
+      const cancelBtn = Array.from(container.querySelectorAll("button")).find((b) => /cancel/i.test(b.textContent || ""));
+      await act(async () => { cancelBtn?.click(); await Promise.resolve(); });
+      expect(container.textContent).toContain("Remote benchmark runner for sparky is unavailable");
+
+      // Poll 2 reconnects while mirror is still stale -> keeps BOTH stale notice AND request error visible.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("refreshing mirrored data");
+      expect(container.textContent).toContain("Remote benchmark runner for sparky is unavailable");
+
+      // Poll 3 finishes and refreshes clean runner status -> clears stale alert and renders completed results.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(container.textContent).toContain("Remote runner: sparky");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector(".bench-status-pill--completed")).not.toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
