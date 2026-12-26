@@ -413,12 +413,14 @@ function emptyResults() {
 }
 
 export class QualityBenchManager {
-  constructor(historyPath = HISTORY_PATH, activePath = ACTIVE_PATH, fidelityDir = undefined, referencesPath = REFERENCES_PATH) {
+  constructor(historyPath = HISTORY_PATH, activePath = ACTIVE_PATH, fidelityDir = undefined, referencesPath = REFERENCES_PATH, opts = {}) {
     /** @type {Map<string, object>} */
     this.jobs = new Map();
     /** Where fidelity side files live; undefined = the module default (config/quality-fidelity). */
     this.fidelityDir = fidelityDir;
     this.referencesPath = referencesPath;
+    this._onlySparkId = opts.onlySparkId || null;
+    this._assertPeersFree = typeof opts.assertPeersFree === "function" ? opts.assertPeersFree : null;
     /** @type {Record<string, { sparkId: string, benchId: string, modelId: string | null, pinnedAt: number }>} family key → reference run */
     this.references = {};
     this._loadReferences();
@@ -569,8 +571,8 @@ export class QualityBenchManager {
    * Pin a saved run as the reference for its model family (comparisons default to it).
    * @returns {{ ok: true, key: string } | { ok: false, reason: "missing" | "running" | "retry" | "no-model" }}
    */
-  setReference(sparkId, benchId) {
-    const job = this.getJob(benchId);
+  setReference(sparkId, benchId, knownJob = null) {
+    const job = knownJob || this.getJob(benchId);
     if (!job || job.sparkId !== sparkId) return { ok: false, reason: "missing" };
     if (job.status === "running") return { ok: false, reason: "running" };
     if (job.config?.retryOf) return { ok: false, reason: "retry" };
@@ -642,6 +644,7 @@ export class QualityBenchManager {
       const data = JSON.parse(fs.readFileSync(this.historyPath, "utf8"));
       if (!data || typeof data !== "object") return;
       for (const [sparkId, list] of Object.entries(data)) {
+        if (this._onlySparkId && sparkId !== this._onlySparkId) continue;
         if (!Array.isArray(list)) continue;
         const cleaned = list
           .filter((j) => j && typeof j === "object" && j.benchId && j.sparkId)
@@ -660,6 +663,7 @@ export class QualityBenchManager {
     let changed = false;
     for (const snap of leftovers) {
       if (!snap?.benchId || !snap?.sparkId) continue;
+      if (this._onlySparkId && snap.sparkId !== this._onlySparkId) continue;
       if (this.getHistory(snap.sparkId).some((j) => j.benchId === snap.benchId)) continue;
       const interrupted = {
         ...snap,
@@ -968,12 +972,16 @@ export class QualityBenchManager {
       err.status = 409;
       throw err;
     }
-    if (decodeBenchManager.getActive(sparkId)) {
+    if (this._assertPeersFree) {
+      this._assertPeersFree(sparkId);
+      return;
+    }
+    if (decodeBenchManager?.getActive(sparkId)) {
       const err = new Error("A decode benchmark is already running for this Spark");
       err.status = 409;
       throw err;
     }
-    if (prefillBenchManager.getActive(sparkId)) {
+    if (prefillBenchManager?.getActive(sparkId)) {
       const err = new Error("A prefill benchmark is already running for this Spark");
       err.status = 409;
       throw err;
@@ -1547,7 +1555,8 @@ export class QualityBenchManager {
   }
 }
 
-export const qualityBenchManager = new QualityBenchManager();
+export const qualityBenchManager =
+  process.env.SPARKDASH_BENCH_RUNNER_MODE === "1" ? null : new QualityBenchManager();
 
 export const QUALITY_BENCH_DEFAULTS = {
   categories: [...QUALITY_CATEGORIES],

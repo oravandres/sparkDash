@@ -668,7 +668,7 @@ export async function runConcurrencyWave({
  * interrupted so GET /bench/:id keeps working instead of returning 404.
  */
 export class DecodeBenchManager {
-  constructor(historyPath = HISTORY_PATH, activePath = ACTIVE_PATH) {
+  constructor(historyPath = HISTORY_PATH, activePath = ACTIVE_PATH, opts = {}) {
     /** @type {Map<string, object>} */
     this.jobs = new Map();
     /** @type {Map<string, string>} sparkId → active benchId */
@@ -677,6 +677,8 @@ export class DecodeBenchManager {
     this.historyBySpark = new Map();
     this.historyPath = historyPath;
     this.activePath = activePath;
+    this._onlySparkId = opts.onlySparkId || null;
+    this._assertPeersFree = typeof opts.assertPeersFree === "function" ? opts.assertPeersFree : null;
     /** @type {((kind: string, job: object) => void) | null} */
     this._onEvent = null;
     this._loadHistory();
@@ -794,6 +796,7 @@ export class DecodeBenchManager {
       const data = JSON.parse(raw);
       if (!data || typeof data !== "object") return;
       for (const [sparkId, list] of Object.entries(data)) {
+        if (this._onlySparkId && sparkId !== this._onlySparkId) continue;
         if (!Array.isArray(list)) continue;
         const cleaned = list
           .filter((j) => j && typeof j === "object" && j.benchId && j.sparkId)
@@ -822,6 +825,7 @@ export class DecodeBenchManager {
     let changed = false;
     for (const snap of leftovers) {
       if (!snap?.benchId || !snap?.sparkId) continue;
+      if (this._onlySparkId && snap.sparkId !== this._onlySparkId) continue;
       // Already in history from a prior clean finalize — skip
       const hist = this.getHistory(snap.sparkId);
       if (hist.some((j) => j.benchId === snap.benchId)) continue;
@@ -985,6 +989,7 @@ export class DecodeBenchManager {
       err.status = 409;
       throw err;
     }
+    this._assertPeersFree?.(sparkId);
 
     const concurrencies = normalizeConcurrencies(rawConc);
     if (!concurrencies.length) {
@@ -1276,7 +1281,8 @@ function publicJob(job) {
   };
 }
 
-export const decodeBenchManager = new DecodeBenchManager();
+export const decodeBenchManager =
+  process.env.SPARKDASH_BENCH_RUNNER_MODE === "1" ? null : new DecodeBenchManager();
 
 export const DECODE_BENCH_DEFAULTS = {
   allowedConcurrencies: [...ALLOWED_CONCURRENCIES].sort((a, b) => a - b),
