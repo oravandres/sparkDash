@@ -392,7 +392,7 @@ function publicJob(job) {
  * Job manager: one active prefill job per Spark, history on disk.
  */
 export class PrefillBenchManager {
-  constructor(historyPath = HISTORY_PATH, activePath = ACTIVE_PATH) {
+  constructor(historyPath = HISTORY_PATH, activePath = ACTIVE_PATH, opts = {}) {
     /** @type {Map<string, object>} */
     this.jobs = new Map();
     /** @type {Map<string, string>} */
@@ -401,6 +401,8 @@ export class PrefillBenchManager {
     this.historyBySpark = new Map();
     this.historyPath = historyPath;
     this.activePath = activePath;
+    this._onlySparkId = opts.onlySparkId || null;
+    this._assertPeersFree = typeof opts.assertPeersFree === "function" ? opts.assertPeersFree : null;
     /** @type {((kind: string, job: object) => void) | null} */
     this._onEvent = null;
     this._loadHistory();
@@ -493,6 +495,7 @@ export class PrefillBenchManager {
       const data = JSON.parse(raw);
       if (!data || typeof data !== "object") return;
       for (const [sparkId, list] of Object.entries(data)) {
+        if (this._onlySparkId && sparkId !== this._onlySparkId) continue;
         if (!Array.isArray(list)) continue;
         const cleaned = list
           .filter((j) => j && typeof j === "object" && j.benchId && j.sparkId)
@@ -515,6 +518,7 @@ export class PrefillBenchManager {
     let changed = false;
     for (const snap of leftovers) {
       if (!snap?.benchId || !snap?.sparkId) continue;
+      if (this._onlySparkId && snap.sparkId !== this._onlySparkId) continue;
       const hist = this.getHistory(snap.sparkId);
       if (hist.some((j) => j.benchId === snap.benchId)) continue;
 
@@ -651,7 +655,9 @@ export class PrefillBenchManager {
       err.status = 409;
       throw err;
     }
-    if (decodeBenchManager.getActive(sparkId)) {
+    if (this._assertPeersFree) {
+      this._assertPeersFree(sparkId);
+    } else if (decodeBenchManager?.getActive(sparkId)) {
       const err = new Error("A decode benchmark is already running for this Spark");
       err.status = 409;
       throw err;
@@ -910,7 +916,8 @@ export class PrefillBenchManager {
   }
 }
 
-export const prefillBenchManager = new PrefillBenchManager();
+export const prefillBenchManager =
+  process.env.SPARKDASH_BENCH_RUNNER_MODE === "1" ? null : new PrefillBenchManager();
 
 export const PREFILL_BENCH_DEFAULTS = {
   allowedContextSizes: [...ALLOWED_CONTEXT_SIZES],
