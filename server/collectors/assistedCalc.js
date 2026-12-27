@@ -10,6 +10,10 @@ const MAX_TOKENS = 64;
 const MAX_DEPTH = 16;
 const MAX_ABS_EXP = 1000;
 const CALC_LINE_RE = /^\s*(?:[-*]\s*)?(?:\*\*)?CALC(?:\*\*)?\s*:\s*(.+?)\s*$/i;
+const CALC_MARKER_RE =
+  /^\s*(?:>\s*)*(?:#{1,6}\s+)?(?:(?:[-*+•]|[*_]{0,2}(?:\(\d{1,3}\)|\d{1,3}[.)])[*_]{0,2})\s+)?[-*]?[*_`]{0,3}CALC[*_`]{0,3}\s*[:\uFF1A]/i;
+const MMLUPRO_FINAL_SUFFIX_RE =
+  /(?:\r?\n){2}Think it through, then end your reply with a line 'Answer: <letter>'\.[ \t]*\r?\n?$/;
 const NUM_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
 
 function tokenize(expr) {
@@ -125,32 +129,102 @@ export function sanitizeCarryText(raw, maxChars = MAX_CARRY_CHARS) {
   return clean.length <= maxChars ? clean : `…${clean.slice(-(maxChars - 1)).trimStart()}`;
 }
 
-/** Extract up to MAX_CALC_LINES `CALC:` lines from visible text plus sanitized surrounding notes. */
+/** Extract up to MAX_CALC_LINES `CALC:` lines from visible text plus sanitized surrounding notes and counts. */
 export function extractCalcRequests(visibleText) {
   const results = [];
   const noteLines = [];
+  let eligible = 0;
   let seen = 0;
+  let rejected = 0;
   for (const line of String(visibleText ?? "").split(/\r?\n/)) {
     const m = line.match(CALC_LINE_RE);
     if (m) {
-      if (seen < MAX_CALC_LINES) {
+      if (eligible < MAX_CALC_LINES) {
         const res = evaluateCalcExpression(m[1]);
         if (res) results.push(res);
+        else rejected += 1;
+      } else {
+        rejected += 1;
       }
+      eligible += 1;
       seen += 1;
-    } else noteLines.push(line);
+    } else if (CALC_MARKER_RE.test(line)) {
+      seen += 1;
+      rejected += 1;
+    } else {
+      noteLines.push(line);
+    }
   }
-  return { results, notes: sanitizeCarryText(noteLines.join("\n")) };
+  return { results, notes: sanitizeCarryText(noteLines.join("\n")), seen, rejected };
+}
+
+/** Extract hidden `<think>` text left inline inside raw content when no stream reasoning parser split it. */
+function extractInlineReasoning(rawAnswer) {
+  let s = String(rawAnswer ?? "");
+  const parts = [];
+  s = s.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+    if (inner) parts.push(inner);
+    return "";
+  });
+  const closeIdx = s.toLowerCase().lastIndexOf("</think>");
+  if (closeIdx >= 0) {
+    if (closeIdx > 0) parts.push(s.slice(0, closeIdx));
+    s = s.slice(closeIdx + 8);
+  }
+  const openIdx = s.toLowerCase().indexOf("<think>");
+  if (openIdx >= 0) {
+    const tail = s.slice(openIdx + 7);
+    if (tail) parts.push(tail);
+  }
+  return parts.join("\n");
+}
+
+/** Count lines carrying a `CALC:` request marker (for diagnosis only; never evaluates). */
+export function countCalcMarkers(text) {
+  let count = 0;
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    if (CALC_LINE_RE.test(line) || CALC_MARKER_RE.test(line)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Build bounded first-turn diagnostics for an assisted MMLU-Pro retry row.
+ * Stores counts and outcome only (never expressions, notes, or reasoning text).
+ */
+export function buildCalcDiagnostics({ usable, hasFinalAnswer, calc, reasoning = "", rawAnswer = "" }) {
+  const seen = calc?.seen ?? 0;
+  const rejected = calc?.rejected ?? 0;
+  const valid = calc?.results?.length ?? 0;
+  let outcome;
+  if (!usable) outcome = "blocked";
+  else if (seen === 0) outcome = "none";
+  else if (valid === 0) outcome = "invalid";
+  else if (hasFinalAnswer) outcome = "final";
+  else outcome = "executed";
+  const streamReasoning = typeof reasoning === "string" ? reasoning : "";
+  const inlineReasoning = extractInlineReasoning(rawAnswer);
+  const reasoningText = streamReasoning && inlineReasoning
+    ? `${streamReasoning}\n${inlineReasoning}`
+    : streamReasoning || inlineReasoning;
+  return {
+    outcome,
+    seen,
+    rejected,
+    ...(reasoningText ? { reasoningSeen: countCalcMarkers(reasoningText.replace(/<\/?think>/gi, "\n")) } : {}),
+  };
 }
 
 export function buildAssistedFirstPrompt(basePrompt) {
+  const stem = String(basePrompt ?? "").replace(MMLUPRO_FINAL_SUFFIX_RE, "");
   return (
-    `${basePrompt}\n\n` +
-    "Optional arithmetic helper (only if exact numeric computation is needed before choosing): " +
-    "instead of 'Answer: <letter>', end with brief scratch notes and up to 4 lines formatted as " +
-    "'CALC: <expression>' using only numbers, parentheses, scientific notation, +, -, *, /, and ^ (or **). " +
-    "You will then receive the computed values to give your final 'Answer: <letter>'. " +
-    "Otherwise, end directly with 'Answer: <letter>'."
+    `${stem}\n\n` +
+    "Think it through, then make ONE of two exclusive choices:\n" +
+    "If exact arithmetic is needed before choosing a letter, defer your answer until you receive the computed results and output ONLY up to 4 plain CALC: lines, " +
+    "one arithmetic expression per line, using only numbers, parentheses, scientific notation, +, -, *, /, and ^ (or **), " +
+    "with no option letters, no 'Answer:' line, no units, no variable assignments or '=', and no markdown, bullets, or numbering. Example:\n" +
+    "CALC: (12 + 8) / 5\n" +
+    "Otherwise, answer directly without any CALC: lines and end your reply with a line 'Answer: <letter>'."
   );
 }
 

@@ -78,7 +78,7 @@ import {
 import { compareDivergence } from "../../shared/qualityDivergence.js";
 import { plainVerdict, type AreaVerdict } from "./qualityVerdict";
 import { QUALITY_CATEGORY_INFO } from "./qualityCategoryInfo";
-import { QualityRetryComparison, QualityRetryReview, useLocalMmluProReviewLabels } from "./QualityRetryPanel";
+import { QualityRetryComparison, QualityRetryReview, useCalcDiagnosticFormatter, useLocalMmluProReviewLabels } from "./QualityRetryPanel";
 import { MmluProCleanDetails, useMmluProCleanLabels } from "./MmluProCleanDetails";
 import {
   MMLU_PRO_CLEAN_VERSION,
@@ -1272,6 +1272,7 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
   const qualityCategories = useQualityCategoryLabels();
   const cleanLabels = useMmluProCleanLabels();
   const localReviewLabels = useLocalMmluProReviewLabels();
+  const formatCalcDiag = useCalcDiagnosticFormatter();
   const cleanHintsSupported = useMemo(() => supportsMmluProCleanHints(job), [job]);
   const reviewReasons: Record<string, string> = {
     missingStatements: t("quality.review.missingStatements"),
@@ -1367,9 +1368,9 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
                         </span>
                       )}
                       {it.answerFallback && <span className="block text-xs text-muted">{t("quality.usedReserve", { n: it.answerReserve })}</span>}
-                      {(it.calculationCount ?? 0) > 0 && (
-                        <span className="block text-xs text-muted">{t("quality.retry.rowCalcs", { count: it.calculationCount! })}</span>
-                      )}
+                      {formatCalcDiag(it.calculationCount, it.calcDiagnostics).map((line, i) => (
+                        <span key={i} className="block text-xs text-muted">{line}</span>
+                      ))}
                       {it.carriedDraft && <span className="block text-xs text-muted">{t("quality.retry.rowCarriedDraft")}</span>}
                       {it.estimatedCompletionTokens != null && <span className="block text-xs text-muted">{t("quality.estimatedTokens", { n: it.estimatedCompletionTokens })}</span>}
                       {!it.error && !it.ok && !it.finishReason && it.reply === "" && !!it.reasoningChars &&

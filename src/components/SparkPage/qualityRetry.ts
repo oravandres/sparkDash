@@ -1,4 +1,4 @@
-import type { LlmBenchTarget, QualityBenchJob, QualityCategory, QualityItemResult, StartQualityBenchRequest } from "../../api/types";
+import type { LlmBenchTarget, QualityBenchJob, QualityCalcDiagnosticOutcome, QualityCalcDiagnostics, QualityCategory, QualityItemResult, StartQualityBenchRequest } from "../../api/types";
 import { QUALITY_CATEGORIES, qualityRetryable, qualityRowUnscored } from "../../shared/qualityBench.js";
 
 export type RetryRowStatus = "pass" | "wrong" | "emptyCutoff" | "cutoff" | "error" | "disputed";
@@ -95,6 +95,25 @@ export function buildRetryRequest(
   };
 }
 
+const CALC_DIAGNOSTIC_OUTCOMES: ReadonlySet<QualityCalcDiagnosticOutcome> = new Set([
+  "none", "invalid", "final", "executed", "blocked",
+]);
+const nonNegInt = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+
+export function normalizeCalcDiagnostics(raw: unknown): QualityCalcDiagnostics | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = raw as Record<string, unknown>;
+  if (typeof d.outcome !== "string" || !CALC_DIAGNOSTIC_OUTCOMES.has(d.outcome as QualityCalcDiagnosticOutcome)) return null;
+  const seen = nonNegInt(d.seen);
+  const rejected = nonNegInt(d.rejected);
+  if (seen === null || rejected === null) return null;
+  const reasoningSeen = nonNegInt(d.reasoningSeen);
+  return reasoningSeen !== null
+    ? { outcome: d.outcome as QualityCalcDiagnosticOutcome, seen, rejected, reasoningSeen }
+    : { outcome: d.outcome as QualityCalcDiagnosticOutcome, seen, rejected };
+}
+
 export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: QualityBenchJob | null) {
   const parentById = new Map((parentJob?.results?.items ?? []).map((it) => [it.id, it]));
   const catMap = new Map<
@@ -136,6 +155,7 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
       answerFallback: Boolean(row.answerFallback),
       answerReserve: row.answerReserve,
       calculationCount,
+      calcDiagnostics: normalizeCalcDiagnostics(row.calcDiagnostics),
       carriedDraft,
     };
   });

@@ -1,12 +1,12 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getQualityBench } from "../../api/client";
-import type { QualityBenchJob, QualityItemResult } from "../../api/types";
+import type { QualityBenchJob, QualityCalcDiagnostics, QualityItemResult } from "../../api/types";
 import { QUALITY_LABEL_MAX } from "../../shared/qualityBench.js";
 import { useQualityCategoryLabels } from "./qualityCategoryLabels";
 import { supportsMmluProCleanHints } from "./mmluProClean";
 import {
-  canAssistRetrySelection, isAssistedRetryJob, isRetryPresetItem, localMmluProReview, retryRowStatus, summarizeRetryComparison,
+  canAssistRetrySelection, isAssistedRetryJob, isRetryPresetItem, localMmluProReview, normalizeCalcDiagnostics, retryRowStatus, summarizeRetryComparison,
   type LocalMmluProReviewConfidence, type LocalMmluProReviewReason, type RetryOutcome, type RetryRowStatus,
 } from "./qualityRetry";
 
@@ -21,6 +21,33 @@ export function useLocalMmluProReviewLabels(): { reasons: Record<LocalMmluProRev
       bookXReading: t("quality.localReview.reasons.bookXReading"),
     },
     confidence: { high: t("quality.localReview.confidence.high"), medium: t("quality.localReview.confidence.medium"), unconfirmed: t("quality.localReview.confidence.unconfirmed") },
+  };
+}
+
+export function useCalcDiagnosticFormatter() {
+  const { t } = useTranslation("benchmarks");
+  return (calculationCount: number | undefined, rawDiag: QualityCalcDiagnostics | null | undefined): string[] => {
+    const count = typeof calculationCount === "number" && calculationCount > 0 ? calculationCount : 0;
+    const diag = normalizeCalcDiagnostics(rawDiag);
+    if (!diag) return count > 0 ? [t("quality.retry.rowCalcs", { count })] : [];
+    const parts: string[] = [];
+    if (diag.outcome === "executed") {
+      parts.push(
+        count > 0
+          ? diag.rejected > 0 ? t("quality.retry.calcExecutedMixed", { count, rejected: diag.rejected }) : t("quality.retry.rowCalcs", { count })
+          : diag.rejected > 0 ? t("quality.retry.calcExecutedRejected", { rejected: diag.rejected }) : t("quality.retry.calcExecuted"),
+      );
+    } else if (diag.outcome === "none") parts.push(t("quality.retry.calcNone"));
+    else if (diag.outcome === "invalid") parts.push(diag.rejected > 0 ? t("quality.retry.calcInvalidCount", { count: diag.rejected }) : t("quality.retry.calcInvalid"));
+    else if (diag.outcome === "final") {
+      parts.push(
+        diag.seen > 0 && diag.rejected > 0 ? t("quality.retry.calcFinalMixed", { count: diag.seen, rejected: diag.rejected })
+          : diag.seen > 0 ? t("quality.retry.calcFinalSeen", { count: diag.seen })
+          : t("quality.retry.calcFinal"),
+      );
+    } else if (diag.outcome === "blocked") parts.push(t("quality.retry.calcBlocked"));
+    if (diag.reasoningSeen && diag.reasoningSeen > 0) parts.push(t("quality.retry.calcReasoning", { count: diag.reasoningSeen }));
+    return parts;
   };
 }
 
@@ -219,6 +246,7 @@ export function QualityRetryComparison({
   const qualityCategories = useQualityCategoryLabels();
   const statusLabels = useRetryStatusLabels();
   const localReviewLabels = useLocalMmluProReviewLabels();
+  const formatCalcDiag = useCalcDiagnosticFormatter();
   const localReviewSupported = useMemo(() => supportsMmluProCleanHints(job), [job]);
   const isAssisted = isAssistedRetryJob(job);
   const parentId = job.config.retryOf ?? null;
@@ -374,7 +402,7 @@ export function QualityRetryComparison({
                     <td className={`q-retry__st q-retry__st--${r.after}`}>{statusLabels[r.after]}</td>
                     <td className={r.outcome === "recovered" ? "is-ok" : "is-no"}>{outcomeLabels[r.outcome]}</td>
                     <td className="q-table__note">
-                      {[r.detail, r.answerFallback ? t("quality.usedReserve", { n: r.answerReserve }) : null, r.calculationCount > 0 ? t("quality.retry.rowCalcs", { count: r.calculationCount }) : null, r.carriedDraft ? t("quality.retry.rowCarriedDraft") : null].filter(Boolean).join(" · ")}
+                      {[r.detail, r.answerFallback ? t("quality.usedReserve", { n: r.answerReserve }) : null, ...formatCalcDiag(r.calculationCount, r.calcDiagnostics), r.carriedDraft ? t("quality.retry.rowCarriedDraft") : null].filter(Boolean).join(" · ")}
                       {localNote && <span className="q-retry__local-note">{t("quality.localReview.itemHint", { reason: localReviewLabels.reasons[localNote.reason], confidence: localReviewLabels.confidence[localNote.confidence] })}</span>}
                     </td>
                   </tr>

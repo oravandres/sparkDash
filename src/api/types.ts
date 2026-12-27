@@ -2628,6 +2628,15 @@ export interface QualityEngineInfo {
   probedAt: number;
 }
 
+export type QualityCalcDiagnosticOutcome = "none" | "invalid" | "final" | "executed" | "blocked";
+
+export interface QualityCalcDiagnostics {
+  outcome: QualityCalcDiagnosticOutcome;
+  seen: number;
+  rejected: number;
+  reasoningSeen?: number;
+}
+
 export interface QualityItemResult {
   id: string;
   category: QualityCategory;
@@ -2645,6 +2654,8 @@ export interface QualityItemResult {
   firstFinishReason?: string;
   /** Successful calculator expressions supplied during an assisted retry. */
   calculationCount?: number;
+  /** Per-item calculator diagnostics for assisted MMLU-Pro retries, omitted on ordinary and prior rows. */
+  calcDiagnostics?: QualityCalcDiagnostics;
   /** Bounded prior notes carried into the answer reserve during an assisted retry. */
   carriedDraft?: boolean;
   promptTokens: number;
