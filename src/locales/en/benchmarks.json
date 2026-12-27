@@ -216,6 +216,46 @@
       "genome":"The key conflicts with the segmented double-stranded RNA genome.",
       "rootPairs":"The question asks for a single count of positive roots, but the options give unexplained pairs."
     },
+    "mmluProClean":{
+      "summary":"MMLU-Pro-Clean v{{version}} · {{pct}}% ({{passed}}/{{retained}}) · {{excluded}} excluded",
+      "summaryRunA":"MMLU-Pro-Clean v{{version}} · A {{pct}}% ({{passed}}/{{retained}}) · {{excluded}} excluded",
+      "summaryWithCompare":"MMLU-Pro-Clean v{{version}} · A {{pct}}% ({{passed}}/{{retained}}) · B {{otherPct}}% ({{otherPassed}}/{{retained}}) · {{excluded}} excluded",
+      "detailsToggle":"Details",
+      "excludedCounts":"{{passed}} passed, {{missed}} missed",
+      "excludedCountsCutoffs":"{{passed}} passed, {{missed}} missed, {{cutoffs}} cut off",
+      "excludedBreakdown":"{{excluded}}/{{total}} fixed exclusions: {{counts}}.",
+      "excludedBreakdownRunA":"{{excluded}}/{{total}} fixed exclusions · Run A: {{countsA}}.",
+      "excludedBreakdownCompare":"{{excluded}}/{{total}} fixed exclusions · Run A: {{countsA}} · Run B: {{countsB}}.",
+      "denominatorNote":"Denominator is all {{retained}} retained questions; retained max_tokens cutoffs count as misses. Official score and retries are unchanged.",
+      "retainedCutoffsNote_one":"{{count}} retained cutoff counted as a miss in the {{retained}} denominator.",
+      "retainedCutoffsNote_other":"{{count}} retained cutoffs counted as misses in the {{retained}} denominator.",
+      "retainedCutoffsNoteRun_one":"{{run}}: {{count}} retained cutoff counted as a miss in the {{retained}} denominator.",
+      "retainedCutoffsNoteRun_other":"{{run}}: {{count}} retained cutoffs counted as misses in the {{retained}} denominator.",
+      "caveat":"Diagnostic sensitivity view (model-reviewed, not an official TIGER-Lab revision). Read alongside the official MMLU-Pro score.",
+      "sourcePrefix":"Source:",
+      "ledgerRef":"pinned {{repo}} {{path}} @ {{rev}}",
+      "tableCaption":"Flagged MMLU-Pro questions ({{count}})",
+      "colOutcome":"Run",
+      "colReason":"Reason",
+      "colConfidence":"Confidence",
+      "outcomePass":"✓ Pass",
+      "outcomeMiss":"✗ Miss",
+      "outcomeCutoff":"Cut off",
+      "itemHint":"MMLU-Pro-Clean v{{version}} · {{reason}} · {{confidence}}",
+      "reasons":{
+        "ambiguous":"Ambiguous",
+        "multipleDefensible":"Multiple defensible answers",
+        "wrongKey":"Suspected wrong key"
+      },
+      "confidence":{
+        "high":"High confidence",
+        "medium":"Medium confidence"
+      },
+      "confidenceShort":{
+        "high":"High",
+        "medium":"Medium"
+      }
+    },
     "retry":{
       "button":"Retry failed items", "buttonTitle":"Review and retry eligible failed or cut-off items from this completed run", "reviewTitle":"Retry failed items", "reviewSub":"From {{source}} · {{selected}} of {{total}} eligible selected", "preset":"Tokenizer misses + answerless cutoffs ({{count}})", "selectAll":"Select all ({{count}})", "clear":"Clear",
       "policy":"Thinking policy", "policyBounded":"Bounded thinking (recommended)", "policyOriginal":"Original / off", "policyBoundedHint":"Enables bounded thinking on Tokenizer, QA, Instruction following and MMLU, plus direct-answer reserve on answerless MMLU-Pro and MATH-500 cutoffs.", "policyUnsupported":"Bounded thinking requires ds41-fast with at least 64k context; this retry uses original settings.",
