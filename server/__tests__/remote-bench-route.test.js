@@ -217,7 +217,7 @@ test("Blade routes sparky benches to Sparky runner, enforces conflict/offline be
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    return { status: res.status, json: await res.json() };
+    return { status: res.status, headers: res.headers, json: await res.json() };
   };
 
   // 1. Reject custom host on remote-runner unit (400, no local fallback)
@@ -244,6 +244,7 @@ test("Blade routes sparky benches to Sparky runner, enforces conflict/offline be
 
   const offlineList = await req(`/api/sparks/sparky/llm/quality-bench?port=${logicalPort}`);
   assert.equal(offlineList.status, 200);
+  assert.equal(offlineList.headers.get("cache-control"), "no-store");
   assert.equal(offlineList.json.runner?.connected, false);
   assert.equal(offlineList.json.active?.benchId, benchId);
   assert.equal((await req(`/api/sparks/sparky/llm/quality-bench/${benchId}`)).status, 503);
@@ -266,6 +267,12 @@ test("Blade routes sparky benches to Sparky runner, enforces conflict/offline be
   }, 20_000);
   assert.equal(finished.status, "completed");
   assert.equal(finished.config.port, logicalPort);
+  const poll = await req(`/api/sparks/sparky/llm/quality-bench?port=${logicalPort}&view=poll`);
+  assert.equal(poll.json.last, null);
+  assert.equal(poll.json.runner.connected, true);
+  assert.equal(poll.json.history[0].benchId, benchId);
+  const full = await req(`/api/sparks/sparky/llm/quality-bench?port=${logicalPort}`);
+  assert.equal(full.json.last.benchId, benchId);
   assert.equal(finished.results.fidelity?.sideFile, true);
   assert.equal(llm.authHeaders.length, 0);
 

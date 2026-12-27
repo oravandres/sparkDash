@@ -459,11 +459,13 @@ export function getQualityBench(
 export function listQualityBench(
   id: string,
   port?: number,
-  historyPort?: number | "all"
+  historyPort?: number | "all",
+  view?: "poll"
 ): Promise<QualityBenchListResponse> {
   const params = new URLSearchParams();
   if (port != null && Number.isInteger(port)) params.set("port", String(port));
   if (historyPort != null) params.set("historyPort", String(historyPort));
+  if (view) params.set("view", view);
   const q = params.size ? `?${params}` : "";
   return apiFetch(`/api/sparks/${id}/llm/quality-bench${q}`);
 }

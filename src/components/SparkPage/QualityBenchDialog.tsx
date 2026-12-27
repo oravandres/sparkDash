@@ -1834,7 +1834,7 @@ export function QualityBenchDialog({
     if (!isPage) return;
     const t = setInterval(() => {
       if (pollRef.current != null || startLockRef.current || document.hidden) return;
-      void listQualityBench(sparkId, benchPort, scopeRef.current)
+      void listQualityBench(sparkId, benchPort, scopeRef.current, "poll")
         .then((data) => {
           applyHistory(data.history);
           setRunner(data.runner ?? null);

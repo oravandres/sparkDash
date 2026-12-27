@@ -2263,12 +2263,18 @@ app.get("/api/sparks/:id/llm/quality-bench", async (req, res) => {
     if (!Number.isInteger(hp)) return res.status(400).json({ error: "historyPort must be a port number or \"all\"" });
     historyPort = hp;
   }
+  // The page polls every five seconds. A new runner timestamp can invalidate
+  // the entire response even when the previous run hasn't changed.
+  res.set("Cache-Control", "no-store");
+  const poll = req.query.view === "poll";
   if (remoteBench.handles(spark.id)) {
-    return sendRemote(res, await remoteBench.qualityList(p, hpRaw != null ? String(hpRaw) : null));
+    const out = await remoteBench.qualityList(p, hpRaw != null ? String(hpRaw) : null);
+    if (poll && out.status === 200) return res.json({ ...out.json, last: null });
+    return sendRemote(res, out);
   }
   res.json({
     active: qualityBenchManager.getActive(spark.id),
-    last: qualityBenchManager.getLast(spark.id, p),
+    last: poll ? null : qualityBenchManager.getLast(spark.id, p),
     history: qualityBenchManager.getHistorySummaries(spark.id, historyPort),
     defaults: QUALITY_BENCH_DEFAULTS,
   });
