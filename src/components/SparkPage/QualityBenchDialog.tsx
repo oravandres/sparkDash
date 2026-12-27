@@ -79,6 +79,13 @@ import { compareDivergence } from "../../shared/qualityDivergence.js";
 import { plainVerdict, type AreaVerdict } from "./qualityVerdict";
 import { QUALITY_CATEGORY_INFO } from "./qualityCategoryInfo";
 import { QualityRetryComparison, QualityRetryReview } from "./QualityRetryPanel";
+import { MmluProCleanDetails, useMmluProCleanLabels } from "./MmluProCleanDetails";
+import {
+  MMLU_PRO_CLEAN_VERSION,
+  evaluateMmluProClean,
+  mmluProCleanFlag,
+  supportsMmluProCleanHints,
+} from "./mmluProClean";
 import { buildRetryRequest, canBoundRetryTarget, isRetryJob, retryableRows } from "./qualityRetry";
 import { HistoryTable, PageCard, PageEmpty, PageLayout } from "../bench/sparkdash/pageParts";
 import { qualityHistoryRow, qualityThinkingProfile, type QualityThinkingProfile } from "../bench/sparkdash/historyRows";
@@ -1134,6 +1141,8 @@ function CategoryBars({
   // Fidelity and divergence have no pass rate: they get their own cards below the bars.
   const cats = QUALITY_CATEGORIES.filter((c) => c !== "fidelity" && c !== "divergence" && job.results.categories?.[c]);
   const band = useMemo(() => noiseBand(job, compareJob), [job, compareJob]);
+  const mmluProClean = useMemo(() => evaluateMmluProClean(job), [job]);
+  const compareMmluProClean = useMemo(() => (compareJob ? evaluateMmluProClean(compareJob) : null), [compareJob]);
   if (!cats.length) return null;
   const rowByCat = new Map(compareRows.map((r) => [r.category, r]));
   return (
@@ -1192,6 +1201,13 @@ function CategoryBars({
                     : notes}
                 </div>
               )}
+              {cat === "mmlupro" && mmluProClean ? (
+                <MmluProCleanDetails
+                  clean={mmluProClean}
+                  compareClean={compareMmluProClean}
+                  comparing={Boolean(compareJob)}
+                />
+              ) : null}
             </div>
           );
         })}
@@ -1254,6 +1270,8 @@ function DisagreementTable({ job, compareJob }: { job: QualityBenchJob; compareJ
 function ItemTable({ job }: { job: QualityBenchJob }) {
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
+  const cleanLabels = useMmluProCleanLabels();
+  const cleanHintsSupported = useMemo(() => supportsMmluProCleanHints(job), [job]);
   const reviewReasons: Record<string, string> = {
     missingStatements: t("quality.review.missingStatements"),
     missingEnergy: t("quality.review.missingEnergy"),
@@ -1312,6 +1330,9 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
               {shown.map((it) => {
                 const why = qualityRowUnscored(it);
                 const review = qualityReviewReason(it.id, job.config.suiteVersion);
+                const cleanFlag = cleanHintsSupported
+                  ? mmluProCleanFlag(it.id, job.config.suiteVersion, it.category)
+                  : null;
                 return (
                   <tr key={it.id} className="border-t border-border align-top">
                     <td className="whitespace-nowrap py-1 pr-2 font-tabular text-muted">{it.id}</td>
@@ -1324,6 +1345,15 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
                     <td className="py-1 break-words text-text [overflow-wrap:anywhere]">
                       {it.error ? <span className="text-danger">{it.error}</span> : it.excerpt}
                       {review && <span className="block text-xs text-muted">{t("quality.flagged")} · {reviewReasons[review]}</span>}
+                      {cleanFlag && (
+                        <span className="block text-xs text-muted">
+                          {t("quality.mmluProClean.itemHint", {
+                            version: MMLU_PRO_CLEAN_VERSION,
+                            reason: cleanLabels.reasons[cleanFlag.reason],
+                            confidence: cleanLabels.confidence[cleanFlag.confidence],
+                          })}
+                        </span>
+                      )}
                       {it.answerFallback && <span className="block text-xs text-muted">{t("quality.usedReserve", { n: it.answerReserve })}</span>}
                       {it.estimatedCompletionTokens != null && <span className="block text-xs text-muted">{t("quality.estimatedTokens", { n: it.estimatedCompletionTokens })}</span>}
                       {!it.error && !it.ok && !it.finishReason && it.reply === "" && !!it.reasoningChars &&

@@ -136,6 +136,41 @@ The lightning-bolt shape used in the sparkDash logo and favicon follows the "zap
 `server/collectors/data/mmlu-285.json` (MMLU, Copyright (c) 2020 Dan Hendrycks, MIT). See
 [server/collectors/data/NOTICE.md](./server/collectors/data/NOTICE.md) for the full notices.
 
+### MMLU-Pro-Clean
+
+`src/components/SparkPage/mmluProClean.ts` embeds the 33 suite-v2 MMLU-Pro question exclusion IDs,
+reason categories and confidence labels from [MMLU-Pro-Clean](https://github.com/adamallcock/mmlu-pro-clean)
+v1.3.1 by Adam Allcock (pinned ledger `data/exclusions.jsonl` at revision
+`6c9dccf25634824c0f3fe2027442e6309ae10a5c`, model-reviewed sensitivity audit). Licensed under the
+MIT License, reproduced verbatim below.
+
+```
+MIT License
+
+Copyright (c) 2026 Adam Allcock
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated data files (the "Work"), to deal in the Work
+without restriction, including without limitation the rights to use, copy,
+modify, merge, publish, distribute, sublicense, and/or sell copies of the Work,
+and to permit persons to whom the Work is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Work.
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
+
+---
+This is a corrected derivative of MMLU-Pro (Wang et al., 2024; TIGER-Lab/MMLU-Pro), also MIT-licensed.
+See ATTRIBUTION.md.
+```
+
 ## Not bundled, but used or referenced
 
 - [tool-eval-bench](https://github.com/SeraphimSerapis/tool-eval-bench) by SeraphimSerapis (MIT) is installed and run on your own Spark when you use Tool Eval Bench. Its scenario methodology is adapted from ToolCall-15 by stevibe (MIT), and it credits the Typed Decisions dataset from the LocalLLaMA organization (Apache 2.0).

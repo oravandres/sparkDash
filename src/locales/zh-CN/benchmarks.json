@@ -216,6 +216,46 @@
       "genome":"答案与分节段双链 RNA 基因组不符。",
       "rootPairs":"题目询问正根的单个数量，但选项给出的是未作说明的数对。"
     },
+    "mmluProClean":{
+      "summary":"MMLU-Pro-Clean v{{version}} · {{pct}}%（{{passed}}/{{retained}}）· 排除 {{excluded}} 题",
+      "summaryRunA":"MMLU-Pro-Clean v{{version}} · A {{pct}}%（{{passed}}/{{retained}}）· 排除 {{excluded}} 题",
+      "summaryWithCompare":"MMLU-Pro-Clean v{{version}} · A {{pct}}%（{{passed}}/{{retained}}）· B {{otherPct}}%（{{otherPassed}}/{{retained}}）· 排除 {{excluded}} 题",
+      "detailsToggle":"详情",
+      "excludedCounts":"通过 {{passed}}，答错 {{missed}}",
+      "excludedCountsCutoffs":"通过 {{passed}}，答错 {{missed}}，截断 {{cutoffs}}",
+      "excludedBreakdown":"固定排除 {{excluded}}/{{total}} 题：{{counts}}。",
+      "excludedBreakdownRunA":"固定排除 {{excluded}}/{{total}} 题 · 运行 A：{{countsA}}。",
+      "excludedBreakdownCompare":"固定排除 {{excluded}}/{{total}} 题 · 运行 A：{{countsA}} · 运行 B：{{countsB}}。",
+      "denominatorNote":"分母为全部 {{retained}} 道保留题目，保留题中的 max_tokens 截断计为答错。正式得分与重试列表不变。",
+      "retainedCutoffsNote_one":"{{count}} 道保留题因截断在 {{retained}} 题分母中计为答错。",
+      "retainedCutoffsNote_other":"{{count}} 道保留题因截断在 {{retained}} 题分母中计为答错。",
+      "retainedCutoffsNoteRun_one":"{{run}}：{{count}} 道保留题因截断在 {{retained}} 题分母中计为答错。",
+      "retainedCutoffsNoteRun_other":"{{run}}：{{count}} 道保留题因截断在 {{retained}} 题分母中计为答错。",
+      "caveat":"仅供诊断参考的敏感度视图（模型辅助复核，非 TIGER-Lab 官方修订）。请与 MMLU-Pro 正式得分一并参考。",
+      "sourcePrefix":"来源：",
+      "ledgerRef":"固定台账 {{repo}} {{path}} @ {{rev}}",
+      "tableCaption":"标记的 MMLU-Pro 题目（{{count}}）",
+      "colOutcome":"本次结果",
+      "colReason":"原因",
+      "colConfidence":"置信度",
+      "outcomePass":"✓ 通过",
+      "outcomeMiss":"✗ 答错",
+      "outcomeCutoff":"截断",
+      "itemHint":"MMLU-Pro-Clean v{{version}} · {{reason}} · {{confidence}}",
+      "reasons":{
+        "ambiguous":"存在歧义",
+        "multipleDefensible":"多个合理答案",
+        "wrongKey":"疑似答案有误"
+      },
+      "confidence":{
+        "high":"高置信度",
+        "medium":"中置信度"
+      },
+      "confidenceShort":{
+        "high":"高",
+        "medium":"中"
+      }
+    },
     "retry":{
       "button":"重试失败项", "buttonTitle":"检查并重试本次已完成运行中可重试的失败或截断项目", "reviewTitle":"重试失败项", "reviewSub":"源自 {{source}} · 已选 {{selected}} / {{total}} 个可重试项", "preset":"分词器错误 + 无答案截断（{{count}}）", "selectAll":"全选（{{count}}）", "clear":"清空",
       "policy":"思考策略", "policyBounded":"限额思考（推荐）", "policyOriginal":"原始设置 / 关闭", "policyBoundedHint":"在分词器、问答、指令遵循和 MMLU 中启用限额思考，并在 MMLU-Pro 与 MATH-500 无答案截断时启用直接作答预留。", "policyUnsupported":"限额思考需要 ds41-fast 且上下文不少于 64k；本次重试将使用原始设置。",

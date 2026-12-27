@@ -1355,6 +1355,23 @@
   line-height: 1.4;
   color: var(--color-muted);
 }
+.q-clean { grid-column: 1 / -1; margin-top: 0.15rem; border: 1px solid var(--color-border); border-radius: 8px; background: color-mix(in srgb, var(--color-text) 2%, transparent); font-size: 0.72rem; }
+.q-clean__summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem 0.75rem; padding: 0.35rem 0.6rem; cursor: pointer; list-style: none; color: var(--color-text); font-variant-numeric: tabular-nums; }
+.q-clean__summary::-webkit-details-marker { display: none; }
+.q-clean__toggle { font-size: 0.66rem; color: var(--color-accent); white-space: nowrap; }
+.q-clean__body { display: flex; flex-direction: column; gap: 0.35rem; padding: 0.5rem 0.6rem 0.6rem; border-top: 1px solid var(--color-border); }
+.q-clean__meta, .q-clean__caveat { margin: 0; font-size: 0.69rem; line-height: 1.4; color: var(--color-muted); overflow-wrap: anywhere; }
+.q-clean__meta a { color: var(--color-accent); text-decoration: underline; text-underline-offset: 2px; }
+.q-clean__warn { color: var(--color-warning); }
+.q-clean__caveat { color: var(--color-text); }
+.q-clean__list { max-height: 13rem; overflow: auto; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface-elevated); }
+.q-clean__table { width: 100%; border-collapse: collapse; font-size: 0.69rem; }
+.q-clean__table th, .q-clean__table td { padding: 0.3rem 0.5rem; text-align: left; border-top: 1px solid var(--color-border); vertical-align: top; }
+.q-clean__table thead th { position: sticky; top: 0; border-top: 0; background: var(--color-surface-elevated); color: var(--color-muted); font-size: 0.63rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.q-clean__outcome { font-weight: 600; white-space: nowrap; }
+.q-clean__outcome--pass { color: var(--color-success); }
+.q-clean__outcome--miss { color: var(--color-danger); }
+.q-clean__outcome--cutoff { color: var(--color-warning); }
 .q-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--color-border);
