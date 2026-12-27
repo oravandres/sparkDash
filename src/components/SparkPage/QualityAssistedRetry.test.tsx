@@ -8,7 +8,7 @@ import { flush, render } from "../../testing/render";
 import { qualityHistoryRow } from "../bench/sparkdash/historyRows";
 import { QualityBenchDialog } from "./QualityBenchDialog";
 import { MMLU_PRO_CLEAN_FLAGS, MMLU_PRO_SUITE_V2_IDS, evaluateMmluProClean } from "./mmluProClean";
-import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, localMmluProReview, summarizeRetryComparison } from "./qualityRetry";
+import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, localMmluProReview, normalizeCalcDiagnostics, summarizeRetryComparison } from "./qualityRetry";
 
 vi.mock("../../api/client", () => ({
   cancelQualityBench: vi.fn(), pauseQualityBench: vi.fn(), resumeQualityBench: vi.fn(), clearQualityBenchHistory: vi.fn(),
@@ -140,6 +140,62 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
     try {
       await act(() => setLocale("zh-CN"));
       for (const s of ["辅助诊断", "计算次数", "带入笔记", "已带入前序笔记", "本地复核备注 · 多个正确选项（母传女亦可能） · 高置信度"]) expect(container.textContent).toContain(s);
+    } finally { await act(() => setLocale("en")); }
+    await act(async () => root.unmount());
+  });
+
+  it("displays per-item calcDiagnostics outcomes, mixed rejections, reasoning counts without raw text, legacy rows and zh-CN", async () => {
+    const parent = suiteV2ParentJob();
+    const extraIds = ALL_300_IDS.filter((id) => !LOCAL_FIVE.includes(id) && id !== "mmlupro-12026").slice(0, 5);
+    const [idExecClean, idExecMixed, idInvalid, idFinalClean, idFinalMixed, idNonePlain, idNoneReason, idBlocked, idLegacyCount, idLegacyBare, idExecNoCount] = [...LOCAL_FIVE, "mmlupro-12026", ...extraIds];
+    const items: QualityItemResult[] = [
+      makeRow(idExecClean, "mmlupro", { ok: true, calculationCount: 2, calcDiagnostics: { outcome: "executed", seen: 2, rejected: 0 }, detail: "parsed C" }),
+      makeRow(idExecMixed, "mmlupro", { ok: false, calculationCount: 2, carriedDraft: true, calcDiagnostics: { outcome: "executed", seen: 3, rejected: 1 }, detail: "parsed D" }),
+      makeRow(idInvalid, "mmlupro", { ok: false, calcDiagnostics: { outcome: "invalid", seen: 2, rejected: 2, reasoningSeen: 0 }, detail: "parsed B" }),
+      makeRow(idFinalClean, "mmlupro", { ok: true, calcDiagnostics: { outcome: "final", seen: 1, rejected: 0 }, detail: "parsed A" }),
+      makeRow(idFinalMixed, "mmlupro", { ok: true, calcDiagnostics: { outcome: "final", seen: 3, rejected: 1 }, detail: "parsed E" }),
+      makeRow(idNonePlain, "mmlupro", { ok: true, calcDiagnostics: { outcome: "none", seen: 0, rejected: 0 }, detail: "parsed A" }),
+      makeRow(idNoneReason, "mmlupro", { ok: false, reasoning: "PRIVATE_REASONING_CALC_SECRET", calcDiagnostics: { outcome: "none", seen: 0, rejected: 0, reasoningSeen: 2 }, detail: "parsed F" }),
+      makeRow(idBlocked, "mmlupro", { ok: false, finishReason: "length", reply: "", excerpt: "(no answer — reasoning only)", reasoning: "PRIVATE_BLOCKED_CALC_SECRET", calcDiagnostics: { outcome: "blocked", seen: 0, rejected: 0, reasoningSeen: 1 }, detail: "no 'Answer:' line" }),
+      makeRow(idLegacyCount, "mmlupro", { ok: true, calculationCount: 1, detail: "parsed B" }),
+      makeRow(idLegacyBare, "mmlupro", { ok: true, detail: "parsed C" }),
+      makeRow(idExecNoCount, "mmlupro", { ok: true, calcDiagnostics: { outcome: "executed", seen: 2, rejected: 1 }, detail: "parsed G" }),
+    ];
+    const diagJob: QualityBenchJob = {
+      ...assistedRetryJob(parent), benchId: "b-assisted-diag",
+      config: { ...assistedRetryJob(parent).config, retryItemIds: items.map((r) => r.id) },
+      results: { overallPct: null, skippedLongSizes: [], itemCount: items.length, categories: { mmlupro: { passed: 7, total: items.length, scored: 10, pct: 70, errors: 0, truncated: 1, meanCompletionTokens: 80, hitMaxTokens: 1 } }, items },
+    };
+    expect([normalizeCalcDiagnostics(undefined), normalizeCalcDiagnostics({ outcome: "unknown", seen: 1, rejected: 0 }), normalizeCalcDiagnostics({ outcome: "none", seen: 0 })]).toEqual([null, null, null]);
+    expect(summarizeRetryComparison(diagJob, parent)).toMatchObject({ calculations: 5, itemsWithCalculations: 3 });
+
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: diagJob, history: [diagJob, parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush(); await flush();
+    const panel = container.querySelector(".q-retry") as HTMLElement;
+    const rowText = (id: string) => [...panel.querySelectorAll(".q-retry__list tbody tr")].find((tr) => tr.querySelector("td")?.textContent === id)?.textContent ?? "";
+    expect(panel.textContent).toContain("Calculations53 items");
+    expect(rowText(idExecClean)).toContain("2 calculations");
+    expect(rowText(idExecClean)).not.toContain("rejected");
+    expect(rowText(idExecMixed)).toContain("2 calculations (1 rejected) · carried prior notes");
+    expect(rowText(idInvalid)).toContain("calculator not run (2 CALC lines rejected)");
+    expect(rowText(idInvalid)).not.toContain("reasoning");
+    expect(rowText(idFinalClean)).toContain("calculator skipped, final answer kept (1 CALC line)");
+    expect(rowText(idFinalMixed)).toContain("calculator skipped, final answer kept (3 CALC lines, 1 rejected)");
+    expect(rowText(idNonePlain)).toContain("no calculator request");
+    expect(rowText(idNonePlain)).not.toContain("reasoning");
+    expect(rowText(idNoneReason)).toContain("no calculator request · 2 CALC markers in reasoning (not run)");
+    expect(rowText(idBlocked)).toContain("calculator blocked, first reply unusable · 1 CALC marker in reasoning (not run)");
+    expect(panel.textContent).not.toContain("PRIVATE_REASONING_CALC_SECRET");
+    expect(panel.textContent).not.toContain("PRIVATE_BLOCKED_CALC_SECRET");
+    expect(rowText(idLegacyCount)).toContain("1 calculation");
+    expect(rowText(idLegacyBare)).not.toContain("calculator");
+    expect(rowText(idExecNoCount)).toContain("calculator ran (1 rejected)");
+    expect(panel.textContent).not.toContain("0 calculation");
+    try {
+      await act(() => setLocale("zh-CN"));
+      for (const s of ["2 次计算（1 条被拒）", "未运行计算器（2 条 CALC 行被拒）", "跳过计算器，已采用最终答案（3 条 CALC 行，1 条被拒）", "未请求计算器", "推理中含 2 处 CALC 标记（未执行）", "计算器未启用，首次回复不可用"]) expect(panel.textContent).toContain(s);
     } finally { await act(() => setLocale("en")); }
     await act(async () => root.unmount());
   });

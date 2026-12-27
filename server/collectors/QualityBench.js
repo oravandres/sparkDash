@@ -37,6 +37,7 @@ import {
   buildAssistedCalcReservePrompt,
   buildAssistedCutoffReservePrompt,
   buildAssistedFirstPrompt,
+  buildCalcDiagnostics,
   extractCalcRequests,
   sanitizeCarryText,
 } from "./assistedCalc.js";
@@ -260,8 +261,17 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
     const canLeg2 = Boolean(reserve && item.thinking && !ctrl.signal.aborted && !first.error && first.finishReason);
     // Never consult the key when deciding whether to use the reserve. Preserve a valid final answer first.
     const hasFinalMmlu = assisted && parseMmluAnswer(first.answer || "") != null;
-    const calc = assisted && canLeg2 && !hasFinalMmlu ? extractCalcRequests(firstVisible) : null;
-    const useCalc = Boolean(calc && calc.results.length > 0);
+    const calc = assisted ? extractCalcRequests(firstVisible) : null;
+    const useCalc = Boolean(canLeg2 && !hasFinalMmlu && calc && calc.results.length > 0);
+    const calcDiagnostics = assisted
+      ? buildCalcDiagnostics({
+          usable: canLeg2 && !timedOut,
+          hasFinalAnswer: hasFinalMmlu,
+          calc,
+          reasoning: first.reasoning,
+          rawAnswer: first.answer,
+        })
+      : null;
     const fallback = Boolean(canLeg2 && !useCalc && first.finishReason === "length" && !firstVisible.trim());
     let secondPrompt = null;
     let carriedDraft = false;
@@ -297,6 +307,7 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
       ...(usedReserve ? { answerReserve: reserve, firstFinishReason: first.finishReason } : {}),
       ...(fallback ? { answerFallback: true } : {}),
       ...(useCalc ? { calculationCount: calc.results.length } : {}),
+      ...(calcDiagnostics ? { calcDiagnostics } : {}),
       ...(carriedDraft ? { carriedDraft: true } : {}),
       promptTokens: attempts.reduce((n, r) => n + (r.usage?.promptTokens ?? r.prefillTokens), 0),
       // Reasoning as the server counted it (null when it reports none), and the reasoning text's
