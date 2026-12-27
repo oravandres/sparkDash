@@ -660,6 +660,24 @@ describe("QualityBenchDialog", () => {
     expect(size8k.disabled).toBe(true);
   });
 
+  it("loads the full run once and keeps it visible during lightweight page polls", async () => {
+    vi.useFakeTimers();
+    try {
+      const current = run("b2", "fp4 KV", [true, true], "a");
+      const data = { active: null, history: [current], defaults };
+      vi.mocked(listQualityBench).mockReset()
+        .mockResolvedValueOnce({ ...data, last: current })
+        .mockResolvedValue({ ...data, last: null });
+      const { container } = render(<QualityBenchDialog open variant="page" onClose={() => {}} sparkId="s1" llmPort={8888} modelId="test-model" contextLength={32768} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(listQualityBench).toHaveBeenNthCalledWith(1, "s1", 8888, "all");
+      expect(listQualityBench).toHaveBeenNthCalledWith(2, "s1", 8888, "all", "poll");
+      expect(container.querySelector(".bench-status-pill--completed")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("deletes one saved run after a confirmation and keeps the rest", async () => {
     const current = run("b2", "fp4 KV", [true, true], "a");
     const previous = run("b1", "bf16 KV", [true, false], "b");

@@ -72,8 +72,14 @@ test("quality bench history can be listed for all ports or one, independent of `
   const ids = async (query) => {
     const res = await fetch(`${base}/api/sparks/alpha/llm/quality-bench${query}`);
     assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
     return (await res.json()).history.map((h) => h.benchId).sort();
   };
+  const url = `${base}/api/sparks/alpha/llm/quality-bench?port=18891&historyPort=all`;
+  const full = await (await fetch(url)).json();
+  assert.equal(full.last.benchId, "b");
+  const poll = await (await fetch(`${url}&view=poll`)).json();
+  assert.deepEqual(poll, { ...full, last: null });
   // Unchanged: without historyPort the list still follows `port`.
   assert.deepEqual(await ids("?port=18891"), ["b"]);
   assert.deepEqual(await ids(""), ["a", "b", "c", "d"]);
