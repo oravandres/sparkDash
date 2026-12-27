@@ -74,7 +74,7 @@ function pickLastByPort(history, port, preferStandard = false) {
     );
   };
   if (preferStandard) {
-    const standard = history.filter((j) => !j.config?.retryOf);
+    const standard = history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry);
     return pick(standard) || pick(history) || standard[0] || history[0] || null;
   }
   return pick(history) || history[0] || null;
@@ -430,11 +430,11 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       return Number.isFinite(v) ? Math.max(0, v) : 0;
     },
     getLastDecode: (id, port = null) => (id === sparkId ? pickLastByPort(mirror.decode.history, port, false) : null),
-    getQualityFleetSummaries: () => mirror.quality.history.filter((j) => !j.config?.retryOf).map((j) => ({ ...j, sparkId })),
+    getQualityFleetSummaries: () => mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry).map((j) => ({ ...j, sparkId })),
     async getQualityFleetSummariesLive() {
       const r = await callRpc("GET", "/v1/quality/fleet");
       if (r.transportOk && r.status === 200 && Array.isArray(r.json?.runs)) return r.json.runs.map((j) => ({ ...j, sparkId }));
-      return mirror.quality.history.filter((j) => !j.config?.retryOf).map((j) => ({ ...j, sparkId }));
+      return mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry).map((j) => ({ ...j, sparkId }));
     },
     async checkUnitIdle() {
       const reqEpoch = mutationEpoch;

@@ -4,9 +4,25 @@ import { getQualityBench } from "../../api/client";
 import type { QualityBenchJob, QualityItemResult } from "../../api/types";
 import { QUALITY_LABEL_MAX } from "../../shared/qualityBench.js";
 import { useQualityCategoryLabels } from "./qualityCategoryLabels";
-import { isRetryPresetItem, retryRowStatus, summarizeRetryComparison, type RetryOutcome, type RetryRowStatus } from "./qualityRetry";
+import { supportsMmluProCleanHints } from "./mmluProClean";
+import {
+  canAssistRetrySelection, isAssistedRetryJob, isRetryPresetItem, localMmluProReview, retryRowStatus, summarizeRetryComparison,
+  type LocalMmluProReviewConfidence, type LocalMmluProReviewReason, type RetryOutcome, type RetryRowStatus,
+} from "./qualityRetry";
 
 const sourceTitle = (job: QualityBenchJob) => [job.config.label, job.config.modelId].filter(Boolean).join(" · ") || job.benchId;
+
+export function useLocalMmluProReviewLabels(): { reasons: Record<LocalMmluProReviewReason, string>; confidence: Record<LocalMmluProReviewConfidence, string> } {
+  const { t } = useTranslation("benchmarks");
+  return {
+    reasons: {
+      multipleTrue: t("quality.localReview.reasons.multipleTrue"), descartesRoots: t("quality.localReview.reasons.descartesRoots"),
+      roundingPair: t("quality.localReview.reasons.roundingPair"), anatomyAmbiguous: t("quality.localReview.reasons.anatomyAmbiguous"),
+      bookXReading: t("quality.localReview.reasons.bookXReading"),
+    },
+    confidence: { high: t("quality.localReview.confidence.high"), medium: t("quality.localReview.confidence.medium"), unconfirmed: t("quality.localReview.confidence.unconfirmed") },
+  };
+}
 
 function useRetryStatusLabels(): Record<RetryRowStatus, string> {
   const { t } = useTranslation("benchmarks");
@@ -33,17 +49,24 @@ export function QualityRetryReview({
   canBound: boolean;
   submitting: boolean;
   onCancel: () => void;
-  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string) => void;
+  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string, assistedRetry: boolean) => void;
 }) {
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
   const statusLabels = useRetryStatusLabels();
+  const localReviewLabels = useLocalMmluProReviewLabels();
+  const localReviewSupported = useMemo(() => supportsMmluProCleanHints(sourceJob), [sourceJob]);
   const policyGroup = useId();
   const presetIds = useMemo(() => rows.filter(isRetryPresetItem).map((r) => r.id), [rows]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(presetIds));
   const [boundedThinking, setBoundedThinking] = useState(canBound);
+  const [assistedRetry, setAssistedRetry] = useState(false);
   const [label, setLabel] = useState("");
   const validSelected = useMemo(() => rows.filter((r) => selectedIds.has(r.id)).map((r) => r.id), [rows, selectedIds]);
+  const hasMmluPro = useMemo(() => rows.some((r) => r.category === "mmlupro"), [rows]);
+  const canAssist = useMemo(() => canAssistRetrySelection(rows, validSelected, canBound, boundedThinking), [rows, validSelected, canBound, boundedThinking]);
+  useEffect(() => { if (!canAssist && assistedRetry) setAssistedRetry(false); }, [canAssist, assistedRetry]);
+  const assistedActive = canAssist && assistedRetry;
   const presetActive =
     presetIds.length > 0 && validSelected.length === presetIds.length && presetIds.every((id) => selectedIds.has(id));
   const toggle = (id: string) =>
@@ -123,6 +146,15 @@ export function QualityRetryReview({
           />
         </label>
       </div>
+      {hasMmluPro && (
+        <div className="q-retry__assist">
+          <label className="q-retry__radio">
+            <input type="checkbox" name="assistedRetry" data-testid="assisted-retry-toggle" checked={assistedActive} disabled={submitting || !canAssist} onChange={(e) => setAssistedRetry(e.target.checked)} />
+            <span>{t("quality.retry.assistedLabel")}</span>
+          </label>
+          <p className="bench-sheet__hint">{canAssist ? t("quality.retry.assistedHint") : t("quality.retry.assistedUnavailable")}</p>
+        </div>
+      )}
       <div className="q-table-wrap q-retry__list">
         <table className="q-table">
           <thead>
@@ -137,6 +169,7 @@ export function QualityRetryReview({
           <tbody>
             {rows.map((r) => {
               const st = retryRowStatus(r);
+              const localNote = localReviewSupported ? localMmluProReview(r.id, sourceJob.config.suiteVersion, r.category) : null;
               return (
                 <tr key={r.id}>
                   <td>
@@ -151,7 +184,10 @@ export function QualityRetryReview({
                   <td className="mono">{r.id}</td>
                   <td>{qualityCategories[r.category]}</td>
                   <td className={`q-retry__st q-retry__st--${st}`}>{statusLabels[st]}</td>
-                  <td className="q-table__note">{r.error || r.detail || r.excerpt}</td>
+                  <td className="q-table__note">
+                    {r.error || r.detail || r.excerpt}
+                    {localNote && <span className="q-retry__local-note">{t("quality.localReview.itemHint", { reason: localReviewLabels.reasons[localNote.reason], confidence: localReviewLabels.confidence[localNote.confidence] })}</span>}
+                  </td>
                 </tr>
               );
             })}
@@ -162,13 +198,8 @@ export function QualityRetryReview({
         <button type="button" className="btn btn--sm btn--ghost" disabled={submitting} onClick={onCancel}>
           {t("dialog.cancel")}
         </button>
-        <button
-          type="button"
-          className="btn btn--sm btn--primary"
-          disabled={submitting || !validSelected.length}
-          onClick={() => onSubmit(validSelected, canBound && boundedThinking, label)}
-        >
-          {submitting ? t("quality.starting") : t("quality.retry.run", { count: validSelected.length })}
+        <button type="button" className="btn btn--sm btn--primary" disabled={submitting || !validSelected.length} onClick={() => onSubmit(validSelected, canBound && boundedThinking, label, assistedActive)}>
+          {submitting ? t("quality.starting") : assistedActive ? t("quality.retry.runAssisted", { count: validSelected.length }) : t("quality.retry.run", { count: validSelected.length })}
         </button>
       </div>
     </section>
@@ -187,6 +218,9 @@ export function QualityRetryComparison({
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
   const statusLabels = useRetryStatusLabels();
+  const localReviewLabels = useLocalMmluProReviewLabels();
+  const localReviewSupported = useMemo(() => supportsMmluProCleanHints(job), [job]);
+  const isAssisted = isAssistedRetryJob(job);
   const parentId = job.config.retryOf ?? null;
   const [parentState, setParentState] = useState<{
     job: QualityBenchJob | null;
@@ -220,6 +254,7 @@ export function QualityRetryComparison({
   }, [sparkId, parentId, job.benchId]);
 
   const summary = useMemo(() => summarizeRetryComparison(job, parentState.job), [job, parentState.job]);
+  const showAssistStats = isAssisted || summary.calculations > 0 || summary.carriedDrafts > 0;
   const outcomeLabels: Record<RetryOutcome, string> = {
     recovered: t("quality.retry.recovered"),
     stillMissed: t("quality.retry.stillMissed"),
@@ -237,6 +272,7 @@ export function QualityRetryComparison({
           <span className="q-note-tag">
             {job.config.boundedThinking ? t("quality.boundedThinking") : t("quality.retry.policyOriginal")}
           </span>
+          {isAssisted && <span className="tag tag--warn q-retry__assist-tag">{t("quality.retry.assistedBadge")}</span>}
         </div>
         {parentId && parentState.job && onOpenParent ? (
           <button type="button" className="btn btn--sm btn--ghost" onClick={() => onOpenParent(parentId)}>
@@ -244,7 +280,7 @@ export function QualityRetryComparison({
           </button>
         ) : null}
       </div>
-      <p className="bench-sheet__hint">{t("quality.retry.subsetNotice")}</p>
+      <p className="bench-sheet__hint">{isAssisted ? t("quality.retry.assistedNotice") : t("quality.retry.subsetNotice")}</p>
       {parentState.error && <p className="bench-sheet__error">{parentState.error}</p>}
       {parentId && (
         <p className="bench-sheet__hint">
@@ -274,6 +310,19 @@ export function QualityRetryComparison({
           <span className="eyebrow">{t("quality.retry.errors")}</span>
           <b className={summary.errors > 0 ? "is-down" : ""}>{summary.errors}</b>
         </div>
+        {showAssistStats && (
+          <>
+            <div className="q-fid__stat">
+              <span className="eyebrow">{t("quality.retry.calculations")}</span>
+              <b>{summary.calculations}</b>
+              <span className="q-ci">{t("quality.retry.itemsCount", { count: summary.itemsWithCalculations })}</span>
+            </div>
+            <div className="q-fid__stat">
+              <span className="eyebrow">{t("quality.retry.carriedDrafts")}</span>
+              <b>{summary.carriedDrafts}/{summary.total}</b>
+            </div>
+          </>
+        )}
       </div>
       {summary.byCategory.length > 0 && (
         <table className="q-cat-table">
@@ -315,19 +364,22 @@ export function QualityRetryComparison({
               </tr>
             </thead>
             <tbody>
-              {summary.rows.map((r) => (
-                <tr key={r.id}>
-                  <td className="mono">{r.id}</td>
-                  <td>{qualityCategories[r.category]}</td>
-                  <td className="q-muted">{r.before ? statusLabels[r.before] : "—"}</td>
-                  <td className={`q-retry__st q-retry__st--${r.after}`}>{statusLabels[r.after]}</td>
-                  <td className={r.outcome === "recovered" ? "is-ok" : "is-no"}>{outcomeLabels[r.outcome]}</td>
-                  <td className="q-table__note">
-                    {r.detail ?? ""}
-                    {r.answerFallback ? ` · ${t("quality.usedReserve", { n: r.answerReserve })}` : ""}
-                  </td>
-                </tr>
-              ))}
+              {summary.rows.map((r) => {
+                const localNote = localReviewSupported ? localMmluProReview(r.id, job.config.suiteVersion, r.category) : null;
+                return (
+                  <tr key={r.id}>
+                    <td className="mono">{r.id}</td>
+                    <td>{qualityCategories[r.category]}</td>
+                    <td className="q-muted">{r.before ? statusLabels[r.before] : "—"}</td>
+                    <td className={`q-retry__st q-retry__st--${r.after}`}>{statusLabels[r.after]}</td>
+                    <td className={r.outcome === "recovered" ? "is-ok" : "is-no"}>{outcomeLabels[r.outcome]}</td>
+                    <td className="q-table__note">
+                      {[r.detail, r.answerFallback ? t("quality.usedReserve", { n: r.answerReserve }) : null, r.calculationCount > 0 ? t("quality.retry.rowCalcs", { count: r.calculationCount }) : null, r.carriedDraft ? t("quality.retry.rowCarriedDraft") : null].filter(Boolean).join(" · ")}
+                      {localNote && <span className="q-retry__local-note">{t("quality.localReview.itemHint", { reason: localReviewLabels.reasons[localNote.reason], confidence: localReviewLabels.confidence[localNote.confidence] })}</span>}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

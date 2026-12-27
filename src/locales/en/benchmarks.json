@@ -50,7 +50,7 @@
   "history": {
     "date": "Date", "model": "Model", "result": "Result", "actions": "Actions",
     "open": "Open", "view": "View", "comparing": "Comparing", "compare": "Compare",
-    "delete": "Delete", "deleteTitle": "Remove this run from the history", "peakAt": "peak at", "streamAtOne": "/stream at ×1", "startContext": "start ctx", "bestAt": "best at", "category": "category", "categories": "categories", "retrySubset": "Retry subset",
+    "delete": "Delete", "deleteTitle": "Remove this run from the history", "peakAt": "peak at", "streamAtOne": "/stream at ×1", "startContext": "start ctx", "bestAt": "best at", "category": "category", "categories": "categories", "retrySubset": "Retry subset", "assistedRetry": "Assisted diagnostic",
     "profileBounded": "Bounded thinking", "profileStandard": "Standard", "profileFidelityOnly": "Fidelity only"
   },
   "dialog": {
@@ -261,7 +261,13 @@
       "policy":"Thinking policy", "policyBounded":"Bounded thinking (recommended)", "policyOriginal":"Original / off", "policyBoundedHint":"Enables bounded thinking on Tokenizer, QA, Instruction following and MMLU, plus direct-answer reserve on answerless MMLU-Pro and MATH-500 cutoffs.", "policyUnsupported":"Bounded thinking requires ds41-fast with at least 64k context; this retry uses original settings.",
       "labelPlaceholder":"e.g. retry bounded", "run":"Run retry ({{count}})", "status":"Status", "selectRow":"Select {{id}}", "statusWrong":"Wrong", "statusEmptyCutoff":"Answerless cutoff", "statusCutoff":"Cutoff", "statusError":"Error", "statusPass":"Pass",
       "subsetBadge":"Retry subset · {{count}} items", "subsetNotice":"Targeted retry subset — kept separate from full-suite scores, library references and full-run compare. The parent run remains intact.", "fromParent":"Parent: {{parent}}", "openParent":"Open parent run", "parentLoading":"Loading parent run…", "parentMissing":"Parent run is no longer in history; showing retry subset outcomes only.",
-      "recovered":"Recovered", "stillMissed":"Still missed", "cutoffs":"Cutoffs", "errors":"Errors", "retried":"Retried", "parentCol":"Parent", "retryCol":"Retry", "outcome":"Change", "detail":"Detail"
+      "recovered":"Recovered", "stillMissed":"Still missed", "cutoffs":"Cutoffs", "errors":"Errors", "retried":"Retried", "parentCol":"Parent", "retryCol":"Retry", "outcome":"Change", "detail":"Detail",
+      "assistedLabel":"Assisted retry (diagnostic)", "assistedHint":"Opt-in diagnostic mode for bounded MMLU-Pro retries: adds a calculator and carries bounded prior notes into the answer reserve. Separate from official scores and standard retries.", "assistedUnavailable":"Requires Bounded thinking on ds41-fast (≥ 64k context) with only MMLU-Pro items selected.", "assistedBadge":"Assisted diagnostic", "assistedNotice":"Diagnostic assisted MMLU-Pro retry (calculator + carried prior notes into reserve) — kept strictly separate from official scores, standard retries, references and compare.", "runAssisted":"Run assisted retry ({{count}})", "calculations":"Calculations", "itemsCount_one":"{{count}} item", "itemsCount_other":"{{count}} items", "carriedDrafts":"Carried notes", "rowCalcs_one":"{{count}} calculation", "rowCalcs_other":"{{count}} calculations", "rowCarriedDraft":"carried prior notes"
+    },
+    "localReview":{
+      "itemHint":"Local review note · {{reason}} · {{confidence}}",
+      "reasons":{"multipleTrue":"Multiple true choices (mother-to-daughter also possible)","descartesRoots":"Actual vs possible positive roots (Descartes)","roundingPair":"Rounding leaves no exact option pair","anatomyAmbiguous":"Ambiguous anatomy reference/distractors","bookXReading":"Broad vs specific Book X reading"},
+      "confidence":{"high":"High confidence","medium":"Medium confidence","unconfirmed":"Unconfirmed"}
     },
     "noiseFloor":"Noise floor", "noiseFloorTitle":"Run every category again at the same settings, and twice more at concurrency 1 when the run is batched, so run-to-run and batch noise are measured beside the score (2–4× the requests)",
     "noiseHead":"Noise floor", "noiseHint":"Extra passes paired with the primary pass item by item. Flipped — the verdict changed; identical — the reply was byte-identical.",

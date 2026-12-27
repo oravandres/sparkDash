@@ -2307,6 +2307,9 @@
 .q-retry__st--pass { color: var(--color-success); }
 .q-retry__st--wrong, .q-retry__st--error { color: var(--color-danger); }
 .q-retry__st--cutoff, .q-retry__st--emptyCutoff { color: var(--color-warning); }
+.q-retry__assist { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px dashed var(--color-border-strong); border-radius: 8px; background: color-mix(in srgb, var(--color-warning) 6%, transparent); }
+.q-retry__assist-tag { font-size: 10.5px; padding: 1px 7px; }
+.q-retry__local-note { display: block; margin-top: 2px; font-size: 11px; color: var(--color-muted); }
 .q-engine {
   font-size: 11px;
   color: var(--color-muted);
