@@ -3,9 +3,34 @@ import { QUALITY_CATEGORIES, qualityRetryable, qualityRowUnscored } from "../../
 
 export type RetryRowStatus = "pass" | "wrong" | "emptyCutoff" | "cutoff" | "error" | "disputed";
 export type RetryOutcome = "recovered" | "stillMissed" | "cutoff" | "error";
+export type LocalMmluProReviewReason = "multipleTrue" | "descartesRoots" | "roundingPair" | "anatomyAmbiguous" | "bookXReading";
+export type LocalMmluProReviewConfidence = "high" | "medium" | "unconfirmed";
+export interface LocalMmluProReview { readonly id: string; readonly reason: LocalMmluProReviewReason; readonly confidence: LocalMmluProReviewConfidence; }
+
+/** Local UI-only review annotations on fixed suite v2 MMLU-Pro items (never sent to the model or folded into stats). */
+export const LOCAL_MMLU_PRO_REVIEWS: ReadonlyMap<string, LocalMmluProReview> = new Map([
+  ["mmlupro-06348", { id: "mmlupro-06348", reason: "multipleTrue", confidence: "high" }],
+  ["mmlupro-08617", { id: "mmlupro-08617", reason: "descartesRoots", confidence: "high" }],
+  ["mmlupro-09987", { id: "mmlupro-09987", reason: "roundingPair", confidence: "medium" }],
+  ["mmlupro-06355", { id: "mmlupro-06355", reason: "anatomyAmbiguous", confidence: "unconfirmed" }],
+  ["mmlupro-11168", { id: "mmlupro-11168", reason: "bookXReading", confidence: "unconfirmed" }],
+]);
+
+export const localMmluProReview = (id: string, suiteVersion?: number, category?: string): LocalMmluProReview | null =>
+  suiteVersion === 2 && (category === undefined || category === "mmlupro") ? (LOCAL_MMLU_PRO_REVIEWS.get(id) ?? null) : null;
 
 export const isRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefined): boolean =>
   Boolean(job?.config?.retryOf || (job?.config?.retryItemIds?.length ?? 0) > 0);
+
+export const isAssistedRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefined): boolean =>
+  isRetryJob(job) && job?.config?.assistedRetry === true;
+
+export function canAssistRetrySelection(rows: readonly QualityItemResult[], selectedIds: Iterable<string>, canBound: boolean, boundedThinking: boolean): boolean {
+  if (!canBound || !boundedThinking) return false;
+  const idSet = new Set(selectedIds);
+  const picked = rows.filter((r) => idSet.has(r.id) && qualityRetryable(r));
+  return picked.length > 0 && picked.every((r) => r.category === "mmlupro");
+}
 
 export function isAnswerlessCutoff(row: QualityItemResult): boolean {
   if (!qualityRetryable(row) || qualityRowUnscored(row) !== "truncated") return false;
@@ -48,10 +73,12 @@ export function buildRetryRequest(
   fallbackPort: number,
   fallbackModelId: string | null,
   label: string,
+  assistedRetry = false,
 ): StartQualityBenchRequest {
   const idSet = new Set(selectedIds);
   const picked = retryableRows(sourceJob).filter((r) => idSet.has(r.id));
   const catSet = new Set(picked.map((r) => r.category));
+  const assist = Boolean(assistedRetry && boundedThinking && picked.length > 0 && picked.every((r) => r.category === "mmlupro"));
   const cfg = sourceJob.config;
   return {
     port: Number.isInteger(cfg.port) ? cfg.port : fallbackPort,
@@ -59,6 +86,7 @@ export function buildRetryRequest(
     retryOf: sourceJob.benchId,
     retryItemIds: picked.map((r) => r.id),
     boundedThinking,
+    ...(assist ? { assistedRetry: true as const } : {}),
     concurrency: cfg.concurrency,
     ...(catSet.has("long") && cfg.longSizes?.length ? { longSizes: cfg.longSizes, longItems: cfg.longItems } : {}),
     label: label.trim(),
@@ -73,7 +101,7 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
     QualityCategory,
     { total: number; recovered: number; stillMissed: number; cutoffs: number; errors: number }
   >();
-  const totals = { recovered: 0, stillMissed: 0, cutoffs: 0, errors: 0 };
+  const totals = { recovered: 0, stillMissed: 0, cutoffs: 0, errors: 0, calculations: 0, itemsWithCalculations: 0, carriedDrafts: 0 };
   const rows = (retryJob.results.items ?? []).map((row) => {
     const after = retryRowStatus(row);
     const outcome: RetryOutcome =
@@ -87,8 +115,15 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
     const p = parentById.get(row.id);
     const b = catMap.get(row.category) ?? { total: 0, recovered: 0, stillMissed: 0, cutoffs: 0, errors: 0 };
     const key = outcome === "cutoff" ? "cutoffs" : outcome === "error" ? "errors" : outcome;
+    const calculationCount = typeof row.calculationCount === "number" && row.calculationCount > 0 ? row.calculationCount : 0;
+    const carriedDraft = row.carriedDraft === true;
     b.total += 1;
     totals[key] += 1;
+    if (calculationCount > 0) {
+      totals.calculations += calculationCount;
+      totals.itemsWithCalculations += 1;
+    }
+    if (carriedDraft) totals.carriedDrafts += 1;
     b[key] += 1;
     catMap.set(row.category, b);
     return {
@@ -100,6 +135,8 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
       detail: row.error || row.detail || row.excerpt || null,
       answerFallback: Boolean(row.answerFallback),
       answerReserve: row.answerReserve,
+      calculationCount,
+      carriedDraft,
     };
   });
   return {

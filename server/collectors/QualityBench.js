@@ -28,10 +28,18 @@ import {
   generateSuite,
   longSizeLabel,
   longSizesForContext,
+  parseMmluAnswer,
   scoreItem,
   summarize,
   visibleAnswer,
 } from "./qualitySuite.js";
+import {
+  buildAssistedCalcReservePrompt,
+  buildAssistedCutoffReservePrompt,
+  buildAssistedFirstPrompt,
+  extractCalcRequests,
+  sanitizeCarryText,
+} from "./assistedCalc.js";
 import {
   QUALITY_CATEGORIES,
   QUALITY_CATEGORY_LABELS,
@@ -137,10 +145,21 @@ export function normalizeQualityOptions(raw = {}) {
   // Noise floor: every category runs again at the same settings, and twice more at concurrency 1
   // when the run is batched, so run-to-run and batch noise are measured beside the score.
   const noiseFloor = !retry && (r.noiseFloor === true || r.noiseFloor === "true" || r.noiseFloor === 1);
+  if (r.assistedRetry !== undefined && typeof r.assistedRetry !== "boolean") {
+    throw badRequest("assistedRetry must be a boolean");
+  }
+  const assistedRetry = r.assistedRetry === true;
+  if (assistedRetry && !retry) {
+    throw badRequest("assistedRetry requires an explicit retry (retryOf and retryItemIds)");
+  }
+  if (assistedRetry && r.boundedThinking !== true) {
+    throw badRequest("assistedRetry requires boundedThinking: true");
+  }
   return {
     categories, longSizes, longItems, concurrency, label, noiseFloor,
     ...(retry || {}),
     ...(r.boundedThinking === true ? { boundedThinking: true } : {}),
+    ...(assistedRetry ? { assistedRetry: true } : {}),
   };
 }
 
@@ -211,8 +230,11 @@ function requestBody(modelId, item, prompt) {
  * One item: request and score.
  * @returns {Promise<object>} item row
  */
-export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiKey = null }) {
-  const prompt = item.category === "long" ? buildLongPrompt(item) : item.prompt;
+export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiKey = null, assistedRetry = false }) {
+  const basePrompt = item.category === "long" ? buildLongPrompt(item) : item.prompt;
+  const reserve = item.answerReserve || 0;
+  const assisted = Boolean(assistedRetry && item.category === "mmlupro" && reserve && item.thinking);
+  const firstPrompt = assisted ? buildAssistedFirstPrompt(basePrompt) : basePrompt;
   const timeoutMs = timeoutMsForItem(item);
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
@@ -227,19 +249,33 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
   }, timeoutMs);
   const t0 = performance.now();
   try {
-    const request = (thinking, maxTokens) => runStreamingRequest(
+    const request = (thinking, maxTokens, promptText) => runStreamingRequest(
       `${baseUrl}/v1/chat/completions`,
-      requestBody(modelId, { ...item, thinking, maxTokens }, prompt),
+      requestBody(modelId, { ...item, thinking, maxTokens }, promptText),
       ctrl.signal,
       { collectContent: true, debug: true, retryOnThinking400: true, thinking, apiKey }
     );
-    const reserve = item.answerReserve || 0;
-    const first = await request(item.thinking, item.maxTokens - reserve);
-    // Never consult the key when deciding whether to use the reserve. A partial answer stands.
-    const fallback = Boolean(reserve && item.thinking && !ctrl.signal.aborted && !first.error &&
-      first.finishReason === "length" && !visibleAnswer(first.answer || "").trim());
-    const result = fallback ? await request(false, reserve) : first;
-    const attempts = fallback ? [first, result] : [first];
+    const first = await request(item.thinking, item.maxTokens - reserve, firstPrompt);
+    const firstVisible = visibleAnswer(first.answer || "");
+    const canLeg2 = Boolean(reserve && item.thinking && !ctrl.signal.aborted && !first.error && first.finishReason);
+    // Never consult the key when deciding whether to use the reserve. Preserve a valid final answer first.
+    const hasFinalMmlu = assisted && parseMmluAnswer(first.answer || "") != null;
+    const calc = assisted && canLeg2 && !hasFinalMmlu ? extractCalcRequests(firstVisible) : null;
+    const useCalc = Boolean(calc && calc.results.length > 0);
+    const fallback = Boolean(canLeg2 && !useCalc && first.finishReason === "length" && !firstVisible.trim());
+    let secondPrompt = null;
+    let carriedDraft = false;
+    if (useCalc) {
+      carriedDraft = Boolean(calc.notes);
+      secondPrompt = buildAssistedCalcReservePrompt(basePrompt, calc.results, calc.notes);
+    } else if (fallback) {
+      const draftTail = assisted ? sanitizeCarryText(first.reasoning || first.answer || "") : "";
+      carriedDraft = Boolean(draftTail);
+      secondPrompt = assisted ? buildAssistedCutoffReservePrompt(basePrompt, draftTail) : basePrompt;
+    }
+    const usedReserve = useCalc || fallback;
+    const result = usedReserve ? await request(false, reserve, secondPrompt) : first;
+    const attempts = usedReserve ? [first, result] : [first];
     const answer = String(result.answer || "");
     const reasoning = attempts.map(r => r.reasoning || "").join("");
     const reasoningTokens = attempts.every(r => r.usage?.reasoningTokens != null)
@@ -258,7 +294,10 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
       finishReason: result.finishReason || null,
       completionTokens: estimated && failed ? null : completionTokens,
       ...(estimated ? { estimatedCompletionTokens: completionTokens } : {}),
-      ...(fallback ? { answerFallback: true, answerReserve: reserve, firstFinishReason: first.finishReason } : {}),
+      ...(usedReserve ? { answerReserve: reserve, firstFinishReason: first.finishReason } : {}),
+      ...(fallback ? { answerFallback: true } : {}),
+      ...(useCalc ? { calculationCount: calc.results.length } : {}),
+      ...(carriedDraft ? { carriedDraft: true } : {}),
       promptTokens: attempts.reduce((n, r) => n + (r.usage?.promptTokens ?? r.prefillTokens), 0),
       // Reasoning as the server counted it (null when it reports none), and the reasoning text's
       // length, so a thinking-off category that still reasons is visible per row.
@@ -288,7 +327,7 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
     if (item.disputed) row.disputed = true;
     // Only rows a reader may need to audit carry the full reply: a pass is its own evidence.
     if (!row.ok || row.disputed) row.reply = replyKeep(item, answer);
-    if (!row.ok && reasoning) {
+    if (!row.ok && reasoning && !assisted) {
       row.reasoning = reasoning.length <= REASONING_KEEP_CHARS ? reasoning : `…${reasoning.slice(-REASONING_KEEP_CHARS)}`;
     }
     if (item.category === "long") {
@@ -340,6 +379,10 @@ export function isResumable(record) {
   if (c.suiteVersion !== SUITE_VERSION || c.scoringVersion !== SCORING_VERSION) return false;
   if (c.retryOf !== undefined || c.retryItemIds !== undefined) {
     try { if (!parseRetryFields(c)) return false; } catch { return false; }
+  }
+  if (c.assistedRetry !== undefined) {
+    if (c.assistedRetry !== true || !c.retryOf || c.boundedThinking !== true) return false;
+    if (!Array.isArray(c.categories) || c.categories.length !== 1 || c.categories[0] !== "mmlupro") return false;
   }
   const total = Number(record.progress?.total) || 0;
   const done = Number(record.progress?.done) || 0;
@@ -503,7 +546,7 @@ export class QualityBenchManager {
       const p = Number(port);
       return list.find((j) => j.config?.port === p && j.results?.items?.length > 0) || list.find((j) => j.config?.port === p) || null;
     };
-    const standard = hist.filter((j) => !j.config?.retryOf);
+    const standard = hist.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry);
     if (port != null) {
       const match = pickPort(standard) || pickPort(hist);
       if (match) return withResumable(match);
@@ -533,7 +576,7 @@ export class QualityBenchManager {
   getFleetSummaries() {
     const out = [];
     for (const [sparkId, list] of this.historyBySpark.entries()) {
-      for (const j of list) if (!j.config?.retryOf) out.push({ ...summaryOf(j), sparkId });
+      for (const j of list) if (!j.config?.retryOf && !j.config?.assistedRetry) out.push({ ...summaryOf(j), sparkId });
     }
     out.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
     return out;
@@ -575,7 +618,7 @@ export class QualityBenchManager {
     const job = knownJob || this.getJob(benchId);
     if (!job || job.sparkId !== sparkId) return { ok: false, reason: "missing" };
     if (job.status === "running") return { ok: false, reason: "running" };
-    if (job.config?.retryOf) return { ok: false, reason: "retry" };
+    if (job.config?.retryOf || job.config?.assistedRetry) return { ok: false, reason: "retry" };
     const key = qualityFamilyKey(job.config?.modelId);
     if (!key) return { ok: false, reason: "no-model" };
     this.references[key] = { sparkId, benchId, modelId: job.config.modelId, pinnedAt: Date.now() };
@@ -848,6 +891,9 @@ export class QualityBenchManager {
     });
 
     const categories = QUALITY_CATEGORIES.filter((c) => selectedRows.some((r) => r.category === c));
+    if (settings.assistedRetry && (categories.length !== 1 || categories[0] !== "mmlupro")) {
+      throw badRequest("assistedRetry is only supported for mmlupro retry items");
+    }
     const srcLongSizes = Array.isArray(sc.longSizes) ? QUALITY_LONG_SIZES.filter((s) => sc.longSizes.map(Number).includes(s)) : [];
     const longSizes = categories.includes("long")
       ? (srcLongSizes.length ? srcLongSizes : QUALITY_LONG_SIZES.filter((s) => selectedRows.some((r) => r.category === "long" && Number(r.size) === s)))
@@ -1020,7 +1066,7 @@ export class QualityBenchManager {
       throw err;
     }
     if (!isResumable(record)) {
-      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined;
+      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined || record.config?.assistedRetry !== undefined;
       const err = new Error(
         record.status === "completed"
           ? "This run finished; nothing to resume"
@@ -1190,7 +1236,7 @@ export class QualityBenchManager {
   _updateSummary(job) {
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry ? null : overallPct;
     // Early warning while the run is still going, so a model that ignores "thinking off" is
     // noticed after ten rows rather than after a wasted hour.
     job.results.warnings = thinkingWarnings(job.results.items);
@@ -1203,7 +1249,7 @@ export class QualityBenchManager {
     job.results.items.sort(bySuite);
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry ? null : overallPct;
     job.results.warnings = thinkingWarnings(job.results.items, { final: true });
     // WP1 intervals: the overall's stratified bootstrap and the prompt-clustered long-recall interval.
     const intervals = qualityIntervals(job.results.items);
@@ -1294,6 +1340,10 @@ export class QualityBenchManager {
           if (rec?.modelId && job.config.modelId && rec.modelId !== job.config.modelId) throw new Error(`Served model (${rec.modelId}) does not match retry target (${job.config.modelId})`);
           if (rec?.backend && job._retrySourceBackend && rec.backend !== job._retrySourceBackend) throw new Error(`Served engine (${rec.backend}) does not match retry source (${job._retrySourceBackend})`);
           if (rec?.contextLength && job._retrySourceContext && rec.contextLength !== job._retrySourceContext) throw new Error(`Served context (${rec.contextLength}) does not match retry source (${job._retrySourceContext})`);
+          if (job.config.assistedRetry) {
+            if (rec?.backend && rec.backend !== "ds41-fast") throw new Error(`Assisted retry requires ds41-fast (got ${rec.backend})`);
+            if (rec?.contextLength && rec.contextLength < 65536) throw new Error(`Assisted retry requires at least 65536 context tokens (got ${rec.contextLength})`);
+          }
         }
       }
       if (signal.aborted) {
@@ -1323,6 +1373,9 @@ export class QualityBenchManager {
         items = items.filter((it) => allowed.has(it.id));
         if (items.length !== allowed.size) {
           throw new Error("Selected retry items could not be regenerated from the canonical suite");
+        }
+        if (job.config.assistedRetry && !items.every((it) => it.category === "mmlupro" && it.thinking && it.answerReserve > 0)) {
+          throw new Error("Assisted retry is only available for bounded-thinking mmlupro items");
         }
       }
       // WP2 fidelity: only where the probe measured prompt logprobs; distinguish definitive
@@ -1438,6 +1491,7 @@ export class QualityBenchManager {
                   item,
                   abortSignal: signal,
                   apiKey: job._apiKey,
+                  assistedRetry: Boolean(job.config.assistedRetry),
                 });
               }
               job._inFlight -= 1;

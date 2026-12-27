@@ -2563,6 +2563,8 @@ export interface QualityBenchConfig {
   /** Targeted retry subset of a completed parent run; absent on ordinary jobs. */
   retryOf?: string;
   retryItemIds?: string[];
+  /** Opt-in diagnostic assisted retry (bounded MMLU-Pro only); omitted when off. */
+  assistedRetry?: true;
   /** WP1: "default" | "full" carry a headline overall; "custom" is a partial run. Absent on old runs. */
   profile?: "default" | "full" | "fidelity" | "custom";
   host?: string;
@@ -2641,6 +2643,10 @@ export interface QualityItemResult {
   answerFallback?: boolean;
   answerReserve?: number;
   firstFinishReason?: string;
+  /** Successful calculator expressions supplied during an assisted retry. */
+  calculationCount?: number;
+  /** Bounded prior notes carried into the answer reserve during an assisted retry. */
+  carriedDraft?: boolean;
   promptTokens: number;
   durationMs: number;
   error: string | null;
@@ -2902,6 +2908,7 @@ export interface StartQualityBenchRequest {
   boundedThinking?: boolean;
   retryOf?: string;
   retryItemIds?: string[];
+  assistedRetry?: true;
   modelId?: string | null;
   host?: string;
   tls?: boolean;

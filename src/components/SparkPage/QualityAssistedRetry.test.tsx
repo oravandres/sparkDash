@@ -1,0 +1,146 @@
+import { act } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getQualityBench, listQualityBench, listQualityBenchFleet, startQualityBench } from "../../api/client";
+import type { QualityBenchDefaults, QualityBenchJob, QualityCategory, QualityItemResult } from "../../api/types";
+import { setLocale } from "../../i18n";
+import { qualityAudit, qualityRetryable, qualityReviewReason } from "../../shared/qualityBench.js";
+import { flush, render } from "../../testing/render";
+import { qualityHistoryRow } from "../bench/sparkdash/historyRows";
+import { QualityBenchDialog } from "./QualityBenchDialog";
+import { MMLU_PRO_CLEAN_FLAGS, MMLU_PRO_SUITE_V2_IDS, evaluateMmluProClean } from "./mmluProClean";
+import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, localMmluProReview, summarizeRetryComparison } from "./qualityRetry";
+
+vi.mock("../../api/client", () => ({
+  cancelQualityBench: vi.fn(), pauseQualityBench: vi.fn(), resumeQualityBench: vi.fn(), clearQualityBenchHistory: vi.fn(),
+  deleteQualityBenchRun: vi.fn(), getQualityBench: vi.fn(), listQualityBench: vi.fn(), startQualityBench: vi.fn(),
+  getQualityFidelityCompare: vi.fn(), listQualityBenchFleet: vi.fn(), setQualityReference: vi.fn(), clearQualityReference: vi.fn(),
+}));
+
+const defaults: QualityBenchDefaults = {
+  categories: ["qa", "reason", "arith", "track", "gsm8k", "mmlupro", "math500", "mmlu", "follow", "long", "tokenizer", "fidelity", "divergence"],
+  defaultCategories: ["qa", "reason", "arith", "track", "gsm8k", "mmlupro"],
+  longSizes: [8192, 32768], defaultLongSizes: [32768], defaultLongItems: 3, maxLongItems: 5, defaultConcurrency: 4, maxConcurrency: 16,
+};
+const ALL_300_IDS = [...MMLU_PRO_SUITE_V2_IDS];
+const LOCAL_FIVE = ["mmlupro-06348", "mmlupro-08617", "mmlupro-09987", "mmlupro-06355", "mmlupro-11168"];
+const btn = (root: ParentNode, text: string) => [...root.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement;
+const makeRow = (id: string, category: QualityCategory, extra: Partial<QualityItemResult> = {}): QualityItemResult => ({
+  id, category, ok: true, excerpt: "ok", hash: `h-${id}`, finishReason: "stop", completionTokens: 20, promptTokens: 40, durationMs: 50, error: null, detail: "parsed A", ...extra,
+});
+
+function suiteV2ParentJob(suiteVersion = 2): QualityBenchJob {
+  const mmlu = ALL_300_IDS.map((id) =>
+    LOCAL_FIVE.includes(id) ? makeRow(id, "mmlupro", { ok: false, reply: "Answer: B", excerpt: "Answer: B", detail: "parsed B" })
+      : id === "mmlupro-12026" ? makeRow(id, "mmlupro", { ok: false, finishReason: "length", reply: "", excerpt: "(no answer — reasoning only)", detail: "no 'Answer:' line" })
+      : makeRow(id, "mmlupro"),
+  );
+  const items: QualityItemResult[] = [makeRow("tok-rev-01", "tokenizer", { ok: false, reply: "bad", detail: "wrong" }), ...mmlu];
+  return {
+    benchId: "b-v2-parent", sparkId: "s1", status: "completed", startedAt: 1_780_000_000_000, completedAt: 1_780_001_000_000, durationMs: 1_000_000, error: null,
+    engine: { probedAt: 1, capabilities: null, record: { backend: "ds41-fast", modelId: "DS41", contextLength: 1048576 } as NonNullable<QualityBenchJob["engine"]>["record"] },
+    config: { port: 18000, modelId: "DS41", contextLength: 1048576, suiteVersion, scoringVersion: 7, profile: "full", categories: ["tokenizer", "mmlupro"], longSizes: [], longItems: 3, concurrency: 4, label: "v2 parent" },
+    progress: { currentCategory: null, categoryDone: 0, categoryTotal: 0, done: items.length, total: items.length, message: "Done" },
+    results: { overallPct: 90, skippedLongSizes: [], itemCount: items.length, categories: { tokenizer: { passed: 0, total: 1, scored: 1, pct: 0, errors: 0, meanCompletionTokens: 10, hitMaxTokens: 0 }, mmlupro: { passed: 294, total: 300, scored: 299, pct: 98.3, errors: 0, truncated: 1, budgetLimited: true, meanCompletionTokens: 100, hitMaxTokens: 1 } }, items },
+  };
+}
+
+function assistedRetryJob(parent: QualityBenchJob): QualityBenchJob {
+  const items: QualityItemResult[] = [
+    makeRow("mmlupro-06348", "mmlupro", { ok: true, calculationCount: 2, detail: "parsed C" }),
+    makeRow("mmlupro-08617", "mmlupro", { ok: false, calculationCount: 1, carriedDraft: true, answerFallback: false, detail: "parsed D" }),
+    makeRow("mmlupro-12026", "mmlupro", { ok: true, carriedDraft: true, answerFallback: true, answerReserve: 4096, detail: "parsed A" }),
+  ];
+  return {
+    ...parent, benchId: "b-assisted-3", startedAt: 1_780_010_000_000, completedAt: 1_780_010_060_000, durationMs: 60_000,
+    config: { ...parent.config, profile: "custom", categories: ["mmlupro"], boundedThinking: true, retryOf: parent.benchId, retryItemIds: ["mmlupro-06348", "mmlupro-08617", "mmlupro-12026"], assistedRetry: true, label: "" },
+    progress: { currentCategory: null, categoryDone: 0, categoryTotal: 0, done: 3, total: 3, message: "Done" },
+    results: { overallPct: null, skippedLongSizes: [], itemCount: 3, categories: { mmlupro: { passed: 2, total: 3, scored: 3, pct: 66.7, errors: 0, meanCompletionTokens: 80, hitMaxTokens: 0 } }, items },
+  };
+}
+
+describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
+  beforeEach(() => { vi.clearAllMocks(); vi.mocked(listQualityBenchFleet).mockResolvedValue({ runs: [], references: {} }); });
+
+  it("enforces assistedRetry contract, omits field when off/ineligible, and pins only the 5 local review notes", () => {
+    const parent = suiteV2ParentJob(), rows = parent.results.items!.filter(qualityRetryable);
+    expect(canAssistRetrySelection(rows, ["mmlupro-06348"], true, true)).toBe(true);
+    expect(canAssistRetrySelection(rows, ["mmlupro-06348", "tok-rev-01"], true, true)).toBe(false);
+    expect(canAssistRetrySelection(rows, ["mmlupro-06348"], true, false)).toBe(false);
+    expect(canAssistRetrySelection(rows, ["mmlupro-06348"], false, true)).toBe(false);
+    expect(canAssistRetrySelection(rows, [], true, true)).toBe(false);
+    expect(buildRetryRequest(parent, ["mmlupro-06348"], true, 18000, "DS41", "", false)).not.toHaveProperty("assistedRetry");
+    expect(buildRetryRequest(parent, ["mmlupro-06348", "tok-rev-01"], true, 18000, "DS41", "", true)).not.toHaveProperty("assistedRetry");
+    expect(buildRetryRequest(parent, ["mmlupro-06348"], false, 18000, "DS41", "", true)).not.toHaveProperty("assistedRetry");
+    const onReq = buildRetryRequest(parent, ["mmlupro-06348", "mmlupro-09987"], true, 18000, "DS41", "diag", true);
+    expect(onReq).toMatchObject({ categories: ["mmlupro"], boundedThinking: true, assistedRetry: true, retryItemIds: ["mmlupro-06348", "mmlupro-09987"] });
+    expect([...LOCAL_MMLU_PRO_REVIEWS.keys()]).toEqual(LOCAL_FIVE);
+    expect([localMmluProReview("mmlupro-06348", 2, "mmlupro")?.confidence, localMmluProReview("mmlupro-09987", 2, "mmlupro")?.confidence, localMmluProReview("mmlupro-06355", 2, "mmlupro")?.confidence, localMmluProReview("mmlupro-11168", 2, "mmlupro")?.confidence]).toEqual(["high", "medium", "unconfirmed", "unconfirmed"]);
+    expect([localMmluProReview("mmlupro-06348", 1, "mmlupro"), localMmluProReview("mmlupro-06348", 2, "mmlu"), localMmluProReview("mmlupro-12026", 2, "mmlupro")]).toEqual([null, null, null]);
+    expect([MMLU_PRO_CLEAN_FLAGS.size, evaluateMmluProClean(parent)?.retained, qualityReviewReason("mmlupro-08617", 2), qualityAudit(parent.results.items, 2)?.excluded]).toEqual([33, 267, "rootPairs", 5]);
+  });
+
+  it("keeps assisted retry opt-in & gated to bounded MMLU-Pro on ds41-fast >=64k, clears on switch, and shows local annotations", async () => {
+    const parent = suiteV2ParentJob();
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(startQualityBench).mockResolvedValue({ ...assistedRetryJob(parent), status: "running" });
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush();
+    expect(container.textContent).toContain("Flagged for review · The question asks for a single count of positive roots");
+    expect(container.textContent).toContain("Local review note · Actual vs possible positive roots (Descartes) · High confidence");
+    expect(container.textContent).toContain("Local review note · Ambiguous anatomy reference/distractors · Unconfirmed");
+    expect(container.textContent).toContain("Local review note · Broad vs specific Book X reading · Unconfirmed");
+    await act(async () => btn(container, "Retry failed items").click());
+    const panel = container.querySelector(".q-retry") as HTMLElement;
+    const toggle = panel.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement;
+    expect([toggle.checked, toggle.disabled]).toEqual([false, true]);
+    expect(panel.textContent).toContain("Multiple true choices (mother-to-daughter also possible)");
+    expect(panel.textContent).toContain("Rounding leaves no exact option pair");
+    await act(async () => (panel.querySelector('input[aria-label="Select tok-rev-01"]') as HTMLInputElement).click());
+    expect([toggle.checked, toggle.disabled]).toEqual([false, false]);
+    await act(async () => toggle.click());
+    expect(toggle.checked).toBe(true);
+    expect(btn(panel, "Run assisted retry (1)")).toBeTruthy();
+    await act(async () => (panel.querySelectorAll('.q-retry__policy input[type="radio"]')[1] as HTMLInputElement).click());
+    expect([toggle.checked, toggle.disabled]).toEqual([false, true]);
+    await act(async () => (panel.querySelectorAll('.q-retry__policy input[type="radio"]')[0] as HTMLInputElement).click());
+    expect([toggle.checked, toggle.disabled]).toEqual([false, false]);
+    await act(async () => toggle.click());
+    await act(async () => btn(panel, "Run assisted retry (1)").click());
+    expect(startQualityBench).toHaveBeenCalledWith("s1", { port: 18000, categories: ["mmlupro"], retryOf: "b-v2-parent", retryItemIds: ["mmlupro-12026"], boundedThinking: true, assistedRetry: true, concurrency: 4, label: "", modelId: "DS41" });
+    await act(async () => root.unmount());
+
+    const v1 = suiteV2ParentJob(1);
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: v1, history: [v1], defaults });
+    const lowCtx = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={32768} engine="ds41-fast" />);
+    await flush();
+    expect(lowCtx.container.textContent).not.toContain("Local review note");
+    await act(async () => btn(lowCtx.container, "Retry failed items").click());
+    expect((lowCtx.container.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement).disabled).toBe(true);
+    await act(async () => lowCtx.root.unmount());
+  });
+
+  it("labels assisted diagnostic results, counts/use, history and zh-CN while preserving legacy saved retries", async () => {
+    const parent = suiteV2ParentJob(), assisted = assistedRetryJob(parent);
+    expect(isAssistedRetryJob(assisted)).toBe(true);
+    expect(summarizeRetryComparison(assisted, parent)).toMatchObject({ recovered: 2, stillMissed: 1, calculations: 3, itemsWithCalculations: 2, carriedDrafts: 2 });
+    expect(qualityHistoryRow(assisted)).toMatchObject({ label: "Assisted diagnostic", headline: "2/3", comparable: false });
+    expect(qualityHistoryRow(assisted).detail).toContain("Assisted diagnostic");
+    const legacy: QualityBenchJob = { ...assisted, benchId: "b-legacy", config: { ...assisted.config, assistedRetry: undefined }, results: { ...assisted.results, items: [makeRow("mmlupro-06348", "mmlupro", { ok: true })] } };
+    expect(isAssistedRetryJob(legacy)).toBe(false);
+    expect(summarizeRetryComparison(legacy, parent)).toMatchObject({ calculations: 0, itemsWithCalculations: 0, carriedDrafts: 0 });
+    expect(qualityHistoryRow(legacy).detail).not.toContain("Assisted diagnostic");
+
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: assisted, history: [assisted, parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush(); await flush();
+    for (const s of ["Assisted diagnostic", "Diagnostic assisted MMLU-Pro retry", "Calculations32 items", "Carried notes2/3", "2 calculations", "1 calculation · carried prior notes", "Used the direct answer reserve (4096 tokens) · carried prior notes", "Local review note · Multiple true choices"]) {
+      expect(container.textContent).toContain(s);
+    }
+    try {
+      await act(() => setLocale("zh-CN"));
+      for (const s of ["辅助诊断", "计算次数", "带入笔记", "已带入前序笔记", "本地复核备注 · 多个正确选项（母传女亦可能） · 高置信度"]) expect(container.textContent).toContain(s);
+    } finally { await act(() => setLocale("en")); }
+    await act(async () => root.unmount());
+  });
+});
