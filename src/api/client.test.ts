@@ -20,6 +20,21 @@ describe("fetchInferenceActivity", () => {
   });
 });
 
+describe("listQualityBench", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([undefined, "poll"] as const)("bypasses the browser cache for view %s", async (view) => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ active: null }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { listQualityBench } = await loadClient();
+    await listQualityBench("unit", 18000, "all", view);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/sparks/unit/llm/quality-bench?port=18000&historyPort=all" + (view ? "&view=poll" : ""),
+      expect.objectContaining({ cache: "no-store" }),
+    );
+  });
+});
+
 describe("cancelShowcaseBeacon", () => {
   afterEach(() => {
     localStorage.removeItem("sparkdashToken");

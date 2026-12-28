@@ -467,7 +467,8 @@ export function listQualityBench(
   if (historyPort != null) params.set("historyPort", String(historyPort));
   if (view) params.set("view", view);
   const q = params.size ? `?${params}` : "";
-  return apiFetch(`/api/sparks/${id}/llm/quality-bench${q}`);
+  // Skip temporary cache entries Chrome can create before it receives the no-store response.
+  return apiFetch(`/api/sparks/${id}/llm/quality-bench${q}`, { cache: "no-store" });
 }
 
 export function cancelQualityBench(
