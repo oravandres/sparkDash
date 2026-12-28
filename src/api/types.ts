@@ -2567,6 +2567,8 @@ export interface QualityBenchConfig {
   assistedRetry?: true;
   /** Opt-in strict calculator protocol alongside assistedRetry: true; omitted when off. */
   requireCalculator?: true;
+  /** Opt-in diagnostic reasoning verification prompt (bounded MMLU-Pro only; mutually exclusive with assistedRetry); omitted when off. */
+  verifyReasoning?: true;
   /** WP1: "default" | "full" carry a headline overall; "custom" is a partial run. Absent on old runs. */
   profile?: "default" | "full" | "fidelity" | "custom";
   host?: string;
@@ -2925,6 +2927,7 @@ export interface StartQualityBenchRequest {
   retryItemIds?: string[];
   assistedRetry?: true;
   requireCalculator?: true;
+  verifyReasoning?: true;
   modelId?: string | null;
   host?: string;
   tls?: boolean;

@@ -20,7 +20,7 @@ import { formatContextSize, parseContextSize } from "../src/shared/prefillBench.
 import { PREFILL_RESERVE_TOKENS, sizeFitsContext } from "../src/shared/contextFit.js";
 
 export const RUNNER_PROTOCOL_VERSION = 1;
-const RUNNER_CAPABILITIES = Object.freeze({ requireCalculator: true });
+const RUNNER_CAPABILITIES = Object.freeze({ requireCalculator: true, verifyReasoning: true });
 const MAX_REQUEST_BYTES = 256 * 1024;
 const BENCH_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const FORBIDDEN_FIELDS = [

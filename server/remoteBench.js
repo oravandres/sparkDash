@@ -74,7 +74,7 @@ function pickLastByPort(history, port, preferStandard = false) {
     );
   };
   if (preferStandard) {
-    const standard = history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator);
+    const standard = history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator && !j.config?.verifyReasoning);
     return pick(standard) || pick(history) || standard[0] || history[0] || null;
   }
   return pick(history) || history[0] || null;
@@ -439,11 +439,11 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       return Number.isFinite(v) ? Math.max(0, v) : 0;
     },
     getLastDecode: (id, port = null) => (id === sparkId ? pickLastByPort(mirror.decode.history, port, false) : null),
-    getQualityFleetSummaries: () => mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator).map((j) => ({ ...j, sparkId })),
+    getQualityFleetSummaries: () => mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator && !j.config?.verifyReasoning).map((j) => ({ ...j, sparkId })),
     async getQualityFleetSummariesLive() {
       const r = await callRpc("GET", "/v1/quality/fleet");
       if (r.transportOk && r.status === 200 && Array.isArray(r.json?.runs)) return r.json.runs.map((j) => ({ ...j, sparkId }));
-      return mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator).map((j) => ({ ...j, sparkId }));
+      return mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator && !j.config?.verifyReasoning).map((j) => ({ ...j, sparkId }));
     },
     async checkUnitIdle() {
       const reqEpoch = mutationEpoch;
@@ -505,6 +505,10 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
         const blocked = await requireCapability("requireCalculator", 400, `Remote benchmark runner for ${sparkId} does not support requireCalculator; update the runner first`);
         if (blocked) return blocked;
       }
+      if (body?.verifyReasoning) {
+        const blocked = await requireCapability("verifyReasoning", 400, `Remote benchmark runner for ${sparkId} does not support verifyReasoning; update the runner first`);
+        if (blocked) return blocked;
+      }
       return runStartRpc("quality", "/v1/quality", body);
     },
     async qualityClear(port) {
@@ -551,6 +555,10 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       const saved = mirror.quality.active?.benchId === benchId ? null : (jobCache.get(benchId) || mirror.quality.history.find((j) => j.benchId === benchId));
       if (saved && saved.status !== "running" && saved.config?.requireCalculator) {
         const blocked = await requireCapability("requireCalculator", 409, `Remote benchmark runner for ${sparkId} does not support requireCalculator; update the runner before resuming`);
+        if (blocked) return blocked;
+      }
+      if (saved && saved.status !== "running" && saved.config?.verifyReasoning) {
+        const blocked = await requireCapability("verifyReasoning", 409, `Remote benchmark runner for ${sparkId} does not support verifyReasoning; update the runner before resuming`);
         if (blocked) return blocked;
       }
       return runStartRpc("quality", `/v1/quality/${encodeURIComponent(benchId)}/resume`, body, { accept200: true });

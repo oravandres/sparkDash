@@ -1,7 +1,7 @@
 /**
- * Opt-in calculator-assisted MMLU-Pro retry and smarter reserve regression tests:
- * bounded arithmetic parser, strict validation/resume/history isolation, 2-leg execution,
- * ordinary default preservation, and remote runner normalization.
+ * Opt-in bounded MMLU-Pro diagnostic retry (calculator-assisted, requireCalculator, verifyReasoning)
+ * and smarter reserve regression tests: bounded arithmetic parser, prompt contracts, strict
+ * validation/resume/history isolation, execution, ordinary default preservation, and remote runner gating.
  */
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
@@ -9,7 +9,14 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { QualityBenchManager, isResumable, normalizeQualityOptions, runQualityItem } from "../QualityBench.js";
+import {
+  QualityBenchManager,
+  VERIFY_REASONING_DIRECTIVE,
+  buildVerifyReasoningPrompt,
+  isResumable,
+  normalizeQualityOptions,
+  runQualityItem,
+} from "../QualityBench.js";
 import { generateSuite, SCORING_VERSION, SUITE_VERSION } from "../qualitySuite.js";
 import {
   CALC_REQUIRED_DIRECTIVE,
@@ -21,7 +28,7 @@ import {
   sanitizeCarryText,
 } from "../assistedCalc.js";
 import { createBenchRunnerServer } from "../../benchRunnerServer.js";
-import { createRemoteBenchClient } from "../../remoteBench.js";
+import { RUNNER_PROTOCOL_VERSION, createRemoteBenchClient } from "../../remoteBench.js";
 import { DS41_PRIMARY } from "./fixtures/ds41.js";
 
 const tmpDir = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
@@ -486,4 +493,240 @@ test("requireCalculator: Experiment B prompt, validation/persistence/resume isol
   assert.equal(optDirect.seen[0].messages[0].content, optPrompt);
   const optCutoff = await runWith([{ reasoning: "draft", answer: "", finishReason: "length" }, { answer: `Answer: ${item.expected}` }], { requireCalculator: false });
   assert.deepEqual([optCutoff.seen.length, optCutoff.row.ok, optCutoff.row.answerFallback, optCutoff.row.calculatorRequiredUnmet], [2, true, true, undefined]);
+});
+
+const VERIFY_EXPECTED_DIRECTIVE =
+  "Before choosing, check which facts are stated and which you assumed. " +
+  "Match the scope of the question. " +
+  "If several choices seem true, compare the strongest alternatives and choose the one that best answers the exact wording.";
+const VERIFY_FINAL_SUFFIX = "Think it through, then end your reply with a line 'Answer: <letter>'.";
+
+test("verifyReasoning prompt contract and runQualityItem single-call / unchanged fallback execution", async () => {
+  assert.equal(VERIFY_REASONING_DIRECTIVE, VERIFY_EXPECTED_DIRECTIVE);
+  const bounded = generateSuite({ boundedThinking: true, backend: "ds41-fast", contextLength: 1048576, categories: ["mmlupro"] })[0];
+  const expectedPrompt = buildVerifyReasoningPrompt(bounded.prompt);
+  assert.equal(expectedPrompt.endsWith(`\n\n${VERIFY_EXPECTED_DIRECTIVE}\n\n${VERIFY_FINAL_SUFFIX}`), true);
+  assert.equal(expectedPrompt.replace(`\n\n${VERIFY_EXPECTED_DIRECTIVE}`, ""), bounded.prompt);
+
+  // Only the trailing final answer instruction is matched if a question quotes the suffix text.
+  const quoted = `A prompt ends with:\n\n${VERIFY_FINAL_SUFFIX}\n\nWhich is right?\nA. Yes\nB. No\n\n${VERIFY_FINAL_SUFFIX}`;
+  const builtQuoted = buildVerifyReasoningPrompt(quoted);
+  assert.equal(builtQuoted.split(VERIFY_FINAL_SUFFIX).length - 1, 2);
+  assert.equal(builtQuoted.endsWith(`\n\n${VERIFY_EXPECTED_DIRECTIVE}\n\n${VERIFY_FINAL_SUFFIX}`), true);
+
+  const runWith = async (item, replies, opts = {}) => {
+    const seen = [];
+    const row = await runQualityItem({
+      baseUrl: "http://127.0.0.1:18000", modelId: DS41_PRIMARY, item, ...opts,
+      streamRequest: async (_url, body) => {
+        seen.push(body);
+        const r = replies[seen.length - 1];
+        return { answer: "", reasoning: "", finishReason: "stop", streamDone: true, completionTokens: 12, prefillTokens: 30, usage: { promptTokens: 30, completionTokens: 12, reasoningTokens: r.reasoning ? 5 : 0 }, error: null, ...r };
+      },
+    });
+    return { row, seen };
+  };
+
+  // Single call with verifyReasoning: true, ignores CALC lines, keeps token budget and official scoring.
+  const direct = await runWith(bounded, [{ reasoning: "check facts", answer: `CALC: 2+2\nAnswer: ${bounded.expected}` }], { verifyReasoning: true });
+  assert.deepEqual([direct.seen.length, direct.seen[0].max_tokens, direct.row.ok, direct.row.calculationCount, direct.row.carriedDraft, direct.row.answerFallback], [1, 28672, true, undefined, undefined, undefined]);
+  assert.equal(direct.seen[0].messages[0].content, expectedPrompt);
+  assert.equal("calcDiagnostics" in direct.row, false);
+  assert.equal("calculatorRequiredUnmet" in direct.row, false);
+
+  // Unchanged cutoff fallback: triggers only on empty length cutoff, uses canonical basePrompt without carried thought.
+  const cutoff = await runWith(
+    bounded,
+    [{ reasoning: "SECRET_THOUGHT_MUST_NOT_CARRY", answer: "", finishReason: "length" }, { answer: `Answer: ${bounded.expected}` }],
+    { verifyReasoning: true }
+  );
+  assert.deepEqual([cutoff.seen.length, cutoff.seen[0].max_tokens, cutoff.seen[1].max_tokens, cutoff.row.ok, cutoff.row.answerFallback, cutoff.row.carriedDraft], [2, 28672, 4096, true, true, undefined]);
+  assert.equal(cutoff.seen[0].messages[0].content, expectedPrompt);
+  assert.equal(cutoff.seen[1].messages[0].content, bounded.prompt);
+  assert.equal(cutoff.seen[1].messages[0].content.includes("SECRET_THOUGHT"), false);
+
+  // Default (off) and ineligible items (unbounded / non-mmlupro) keep canonical prompt untouched.
+  const off = await runWith(bounded, [{ answer: `Answer: ${bounded.expected}` }]);
+  assert.equal(off.seen[0].messages[0].content, bounded.prompt);
+  const unbounded = generateSuite({ categories: ["mmlupro"] })[0];
+  const unboundedRun = await runWith(unbounded, [{ answer: `Answer: ${unbounded.expected}` }], { verifyReasoning: true });
+  assert.equal(unboundedRun.seen[0].messages[0].content, unbounded.prompt);
+  const mathItem = generateSuite({ boundedThinking: true, backend: "ds41-fast", contextLength: 1048576, categories: ["math500"] })[0];
+  const mathRun = await runWith(mathItem, [{ answer: `Answer: ${mathItem.expected}` }], { verifyReasoning: true });
+  assert.equal(mathRun.seen[0].messages[0].content, mathItem.prompt);
+
+  // Direct invalid combinations and non-boolean values reject before any model request.
+  for (const badOpts of [
+    { assistedRetry: true, verifyReasoning: true },
+    { requireCalculator: true, verifyReasoning: true },
+    { verifyReasoning: "true" },
+  ]) {
+    let called = false;
+    await assert.rejects(
+      () => runQualityItem({ baseUrl: "http://127.0.0.1:18000", modelId: DS41_PRIMARY, item: bounded, ...badOpts, streamRequest: async () => { called = true; return {}; } }),
+      (e) => e.status === 400
+    );
+    assert.equal(called, false);
+  }
+});
+
+test("verifyReasoning validation, mutual exclusion, isolation, persistence, and resume", (t) => {
+  const mmlu = generateSuite({ categories: ["mmlupro"] }).slice(0, 3);
+  const mathId = generateSuite({ categories: ["math500"] })[0].id;
+  assert.equal("verifyReasoning" in normalizeQualityOptions({ categories: ["mmlupro"], verifyReasoning: false }), false);
+  const valid = normalizeQualityOptions({ retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, verifyReasoning: true });
+  assert.equal(valid.verifyReasoning, true);
+  assert.deepEqual(normalizeQualityOptions(valid), valid);
+
+  for (const bad of [
+    { categories: ["mmlupro"], verifyReasoning: true },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], verifyReasoning: true },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: false, verifyReasoning: true },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, verifyReasoning: "true" },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, verifyReasoning: 1 },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, assistedRetry: true, verifyReasoning: true },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, assistedRetry: true, requireCalculator: true, verifyReasoning: true },
+    { retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, requireCalculator: true, verifyReasoning: true },
+  ]) assert.throws(() => normalizeQualityOptions(bad), (e) => e.status === 400, JSON.stringify(bad));
+
+  const src = makeSource({ mmluFailed: 2 });
+  const prevVerify = { ...src, benchId: "src-v", config: { ...src.config, categories: ["mmlupro"], retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, verifyReasoning: true, profile: "custom" } };
+  const { dir, mgr } = tmpMgr({ s1: [prevVerify, src] });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const baseStart = { sparkId: "s1", lanIp: "127.0.0.1", port: 18000, modelId: DS41_PRIMARY, contextLength: 1048576, backend: "ds41-fast", retryOf: "src-1", retryItemIds: [mmlu[0].id], boundedThinking: true, verifyReasoning: true };
+  for (const ov of [{ retryItemIds: ["tok-fixed-11"] }, { retryItemIds: [mmlu[0].id, mathId] }, { retryItemIds: [mmlu[2].id] }, { backend: "vllm" }, { contextLength: 32768 }]) {
+    assert.throws(() => mgr.start({ ...baseStart, ...ov }), (e) => e.status === 400, JSON.stringify(ov));
+  }
+  assert.equal(mgr.getLast("s1", 18000).benchId, "src-1");
+  assert.equal(mgr.getFleetSummaries().some((j) => j.benchId === "src-v"), false);
+  assert.deepEqual(mgr.setReference("s1", "src-v"), { ok: false, reason: "retry" });
+
+  const mkRec = (extra) => ({ status: "failed", config: { suiteVersion: SUITE_VERSION, scoringVersion: SCORING_VERSION, retryOf: "src-1", retryItemIds: [mmlu[0].id, mmlu[1].id], boundedThinking: true, categories: ["mmlupro"], ...extra }, progress: { done: 1, total: 2 }, results: { items: [{}] } });
+  assert.equal(isResumable(mkRec({ verifyReasoning: true })), true);
+  for (const bad of [
+    { verifyReasoning: true, categories: ["tokenizer"] },
+    { verifyReasoning: true, boundedThinking: false },
+    { verifyReasoning: true, assistedRetry: true },
+    { verifyReasoning: true, requireCalculator: true },
+    { verifyReasoning: "true" },
+  ]) assert.equal(isResumable(mkRec(bad)), false, JSON.stringify(bad));
+});
+
+test("verifyReasoning end-to-end manager execution, persistence, and resume preserve prompt and guard backend", async (t) => {
+  const mmlu = generateSuite({ categories: ["mmlupro"] }).slice(0, 2);
+  const finalSuffix = `\n\n${VERIFY_FINAL_SUFFIX}`;
+  const directiveSuffix = `\n\n${VERIFY_EXPECTED_DIRECTIVE}`;
+  const extractStem = (content) => {
+    const withoutFinal = stemOf(content);
+    return withoutFinal.endsWith(directiveSuffix) ? withoutFinal.slice(0, -directiveSuffix.length) : withoutFinal;
+  };
+  const itemByStem = new Map(mmlu.map((m) => [stemOf(m.prompt), m]));
+  assert.equal(itemByStem.size, 2);
+  const requestedItemId = (body) => itemByStem.get(extractStem(body.messages[0].content))?.id ?? null;
+  let holdSecond = true;
+  const waiting = [];
+  let srv = null, dir = null, mgr = null;
+  t.after(async () => {
+    try { mgr?.interruptAll("cleanup"); } catch { /* ignore */ }
+    for (const fn of waiting.splice(0)) { try { fn(); } catch { /* ignore */ } }
+    if (srv) await srv.close().catch(() => {});
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  srv = await mockLlm((req, res, body) => {
+    if (req.url !== "/v1/chat/completions") {
+      res.writeHead(404);
+      return res.end();
+    }
+    const it = itemByStem.get(extractStem(body.messages[0].content));
+    if (!it) {
+      res.writeHead(400);
+      return res.end();
+    }
+    const reply = () => {
+      if (res.writableEnded || res.destroyed) return;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: `Answer: ${it.expected}` }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+    };
+    if (holdSecond && it.id === mmlu[1].id) waiting.push(reply);
+    else reply();
+  });
+  ({ dir, mgr } = tmpMgr({ s1: [makeSource({ port: srv.port, mmluFailed: 2 })] }));
+
+  const job = mgr.start({ sparkId: "s1", lanIp: "127.0.0.1", port: srv.port, modelId: DS41_PRIMARY, contextLength: 1048576, backend: "ds41-fast", retryOf: "src-1", retryItemIds: [mmlu[0].id, mmlu[1].id], boundedThinking: true, verifyReasoning: true, concurrency: 1 });
+  await until(() => mgr.getJob(job.benchId).progress.done === 1 && waiting.length === 1);
+  mgr.interruptAll("Interrupted");
+  assert.equal(mgr.getJob(job.benchId).resumable, true);
+  assert.deepEqual(srv.chats.map(requestedItemId), [mmlu[0].id, mmlu[1].id]);
+  assert.throws(() => mgr.resumeRun("s1", job.benchId, { lanIp: "127.0.0.1", backend: "vllm", modelId: DS41_PRIMARY, contextLength: 1048576 }), (e) => e.status === 409);
+  holdSecond = false;
+  for (const fn of waiting.splice(0)) fn();
+  mgr.resumeRun("s1", job.benchId, { lanIp: "127.0.0.1", backend: "ds41-fast", modelId: DS41_PRIMARY, contextLength: 1048576 });
+  await until(() => !mgr.activeBySpark.has("s1"));
+  const done = mgr.getJob(job.benchId);
+  assert.deepEqual([done.status, done.config.verifyReasoning, done.results.overallPct, done.results.items.length], ["completed", true, null, 2]);
+  assert.equal(done.results.items.every((r) => r.ok === true), true);
+  const requestedIds = srv.chats.map(requestedItemId);
+  assert.deepEqual(requestedIds, [mmlu[0].id, mmlu[1].id, mmlu[1].id]);
+  assert.equal(requestedIds.filter((id) => id === mmlu[0].id).length, 1);
+  assert.equal(srv.chats.every((c) => c.messages[0].content.endsWith(`${directiveSuffix}${finalSuffix}`)), true);
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, "hist.json"), "utf8")).s1.find((j) => j.benchId === job.benchId);
+  assert.equal(persisted.config.verifyReasoning, true);
+});
+
+test("runner advertises verifyReasoning capability and remote client gates pre-POST while preserving legacy requests", async (t) => {
+  const dataDir = tmpDir("runner-verify-");
+  fs.writeFileSync(path.join(dataDir, "quality-bench-history.json"), JSON.stringify({ sparky: [makeSource({ sparkId: "sparky", port: 18000, mmluFailed: 2 })] }));
+  const runner = createBenchRunnerServer({ runnerId: "sparky", dataDir, targetHost: "127.0.0.1", targetPort: 8000, displayPort: 18000 });
+  t.after(async () => { await runner.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+
+  assert.equal((await runner.dispatch("GET", "/v1/health")).json.capabilities?.verifyReasoning, true);
+  assert.equal((await runner.dispatch("GET", "/v1/state")).json.capabilities?.verifyReasoning, true);
+  const mmluId = generateSuite({ categories: ["mmlupro"] })[0].id;
+  for (const badBody of [
+    { port: 18000, retryOf: "src-1", retryItemIds: [mmluId], boundedThinking: true, assistedRetry: true, verifyReasoning: true },
+    { port: 18000, retryOf: "src-1", retryItemIds: ["tok-fixed-11"], boundedThinking: true, verifyReasoning: true },
+    { port: 18000, retryOf: "src-1", retryItemIds: [mmluId], boundedThinking: true, verifyReasoning: "true" },
+  ]) assert.equal((await runner.dispatch("POST", "/v1/quality", badBody)).status, 400);
+
+  // Remote client against older runner (has requireCalculator, lacks verifyReasoning):
+  const calls = [];
+  let caps = { requireCalculator: true };
+  const savedVerify = { benchId: "q-v-fail", sparkId: "sparky", status: "failed", startedAt: 2000, completedAt: 2500, config: { port: 18000, retryOf: "src-1", boundedThinking: true, verifyReasoning: true }, progress: { done: 1, total: 2 }, results: { overallPct: null, items: [{ id: mmluId, ok: true }] } };
+  const baseJob = { benchId: "src-1", sparkId: "sparky", status: "completed", startedAt: 1000, completedAt: 1500, config: { port: 18000 }, progress: { done: 1, total: 1 }, results: { overallPct: 90, items: [{ id: mmluId, ok: false }] } };
+  const transport = async (method, reqPath, body) => {
+    calls.push({ method, reqPath, body });
+    if (method === "GET" && reqPath === "/v1/health") return { transportOk: true, status: 200, json: { ok: true, version: RUNNER_PROTOCOL_VERSION, runnerId: "sparky", displayPort: 18000, capabilities: caps, activeKind: null, activeBenchId: null, activeCount: 0 } };
+    if (method === "GET" && reqPath === "/v1/state") return { transportOk: true, status: 200, json: { version: RUNNER_PROTOCOL_VERSION, runnerId: "sparky", displayPort: 18000, capabilities: caps, decode: { active: null, last: null, history: [] }, prefill: { active: null, last: null, history: [] }, quality: { active: null, last: baseJob, history: [savedVerify, baseJob] }, liveDecodeTps: {} } };
+    if (method === "POST") return { transportOk: true, status: 202, json: { benchId: "q-new", sparkId: "sparky", status: "running", config: body || {} } };
+    return { transportOk: true, status: 404, json: { error: "not found" } };
+  };
+
+  const client = createRemoteBenchClient({ socketPath: "/unused", sparkId: "sparky", transport });
+  assert.equal(await client.sync(), true);
+  assert.equal(client.getQualityFleetSummaries().some((j) => j.benchId === "q-v-fail"), false);
+
+  const verifyBody = { port: 18000, retryOf: "src-1", retryItemIds: [mmluId], boundedThinking: true, verifyReasoning: true };
+  const blockedStart = await client.qualityStart(verifyBody);
+  assert.equal(blockedStart.status, 400);
+  assert.match(blockedStart.json.error, /verifyReasoning/);
+  assert.equal(calls.some((c) => c.method === "POST" && c.reqPath === "/v1/quality"), false);
+
+  const blockedResume = await client.qualityResume("q-v-fail", {});
+  assert.equal(blockedResume.status, 409);
+  assert.match(blockedResume.json.error, /verifyReasoning/);
+  assert.equal(calls.some((c) => c.method === "POST" && c.reqPath.endsWith("/resume")), false);
+
+  // Legacy requests (including requireCalculator) still succeed against runner lacking verifyReasoning.
+  const legacyReq = await client.qualityStart({ port: 18000, retryOf: "src-1", retryItemIds: [mmluId], boundedThinking: true, assistedRetry: true, requireCalculator: true });
+  assert.equal(legacyReq.status, 202);
+
+  // Upgraded runner advertising verifyReasoning accepts and forwards verifyReasoning: true.
+  caps = { requireCalculator: true, verifyReasoning: true };
+  const okStart = await client.qualityStart(verifyBody);
+  assert.equal(okStart.status, 202);
+  const lastPost = [...calls].reverse().find((c) => c.method === "POST" && c.reqPath === "/v1/quality");
+  assert.equal(lastPost?.body?.verifyReasoning, true);
+  const okResume = await client.qualityResume("q-v-fail", {});
+  assert.equal(okResume.status, 202);
 });

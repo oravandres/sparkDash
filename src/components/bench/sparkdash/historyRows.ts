@@ -47,13 +47,14 @@ export interface BenchmarkHistoryLabels {
   assistedRetry?: string;
   assistedOptionalCalc?: string;
   assistedRequiredCalc?: string;
+  verifyReasoning?: string;
   profileBounded?: string;
   profileStandard?: string;
   profileFidelityOnly?: string;
 }
 
 const DEFAULT_LABELS: BenchmarkHistoryLabels = {
-  peakAt: "peak at", streamAtOne: "/stream at ×1", startContext: "start ctx", bestAt: "best at", category: "category", categories: "categories", retrySubset: "Retry subset", assistedRetry: "Assisted diagnostic", assistedOptionalCalc: "optional calculator", assistedRequiredCalc: "require calculator",
+  peakAt: "peak at", streamAtOne: "/stream at ×1", startContext: "start ctx", bestAt: "best at", category: "category", categories: "categories", retrySubset: "Retry subset", assistedRetry: "Assisted diagnostic", assistedOptionalCalc: "optional calculator", assistedRequiredCalc: "require calculator", verifyReasoning: "Verify reasoning",
   profileBounded: "Bounded thinking", profileStandard: "Standard", profileFidelityOnly: "Fidelity only",
 };
 
@@ -112,6 +113,7 @@ export function qualityHistoryRow(job: QualityBenchJob, labels: BenchmarkHistory
   const isRetry = Boolean(job.config.retryOf || (job.config.retryItemIds?.length ?? 0) > 0);
   const isAssisted = isRetry && job.config.assistedRetry === true;
   const isRequiredCalc = isAssisted && job.config.requireCalculator === true;
+  const isVerify = isRetry && !isAssisted && job.config.requireCalculator !== true && job.config.verifyReasoning === true;
   const profile = job.config.profile ?? qualityProfile(job.config.categories);
   const overall = isRetry || profile === "custom" ? null : job.results?.overallPct;
   const ci = isRetry || profile === "custom" ? null : job.results?.overallCi;
@@ -122,6 +124,7 @@ export function qualityHistoryRow(job: QualityBenchJob, labels: BenchmarkHistory
   const retryTotal = job.config.retryItemIds?.length ?? job.results?.itemCount ?? sums.reduce((n, s) => n + (s?.total ?? 0), 0);
   const subsetLabel = labels.retrySubset ?? DEFAULT_LABELS.retrySubset ?? "Retry subset";
   const assistedLabel = labels.assistedRetry ?? DEFAULT_LABELS.assistedRetry ?? "Assisted diagnostic";
+  const verifyLabel = labels.verifyReasoning ?? DEFAULT_LABELS.verifyReasoning ?? "Verify reasoning";
   const calcModeLabel = isAssisted
     ? isRequiredCalc
       ? (labels.assistedRequiredCalc ?? DEFAULT_LABELS.assistedRequiredCalc ?? "require calculator")
@@ -139,14 +142,14 @@ export function qualityHistoryRow(job: QualityBenchJob, labels: BenchmarkHistory
     id: job.benchId,
     startedAt: job.startedAt,
     status: job.status,
-    label: job.config.label || (isRequiredCalc ? `${assistedLabel} · ${calcModeLabel}` : isAssisted ? assistedLabel : isRetry ? subsetLabel : "—"),
+    label: job.config.label || (isVerify ? verifyLabel : isRequiredCalc ? `${assistedLabel} · ${calcModeLabel}` : isAssisted ? assistedLabel : isRetry ? subsetLabel : "—"),
     badge,
     badgeTone,
     model: job.config.modelId ?? null,
     port: Number.isInteger(job.config.port) ? job.config.port : null,
     headline: isRetry ? (retryTotal > 0 && job.status !== "running" ? `${retryPassed}/${retryTotal}` : "—") : overall == null ? "—" : `${overall.toFixed(1)}%`,
     // WP7: suite and scoring versions on the row, so runs that cannot pair are visible before a compare is refused.
-    detail: [isRetry ? subsetLabel : null, isAssisted ? assistedLabel : null, calcModeLabel, catsText, ci ? `${ci[0].toFixed(1)}–${ci[1].toFixed(1)}` : null, `suite v${job.config.suiteVersion ?? 1} · scoring v${job.config.scoringVersion ?? 1}`]
+    detail: [isRetry ? subsetLabel : null, isVerify ? verifyLabel : null, isAssisted ? assistedLabel : null, calcModeLabel, catsText, ci ? `${ci[0].toFixed(1)}–${ci[1].toFixed(1)}` : null, `suite v${job.config.suiteVersion ?? 1} · scoring v${job.config.scoringVersion ?? 1}`]
       .filter(Boolean)
       .join(" · "),
     ...(isRetry ? { comparable: false } : {}),

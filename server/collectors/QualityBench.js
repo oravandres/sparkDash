@@ -163,12 +163,26 @@ export function normalizeQualityOptions(raw = {}) {
   if (requireCalculator && !assistedRetry) {
     throw badRequest("requireCalculator requires assistedRetry: true");
   }
+  if (r.verifyReasoning !== undefined && typeof r.verifyReasoning !== "boolean") {
+    throw badRequest("verifyReasoning must be a boolean");
+  }
+  const verifyReasoning = r.verifyReasoning === true;
+  if (verifyReasoning && !retry) {
+    throw badRequest("verifyReasoning requires an explicit retry (retryOf and retryItemIds)");
+  }
+  if (verifyReasoning && r.boundedThinking !== true) {
+    throw badRequest("verifyReasoning requires boundedThinking: true");
+  }
+  if (verifyReasoning && (assistedRetry || requireCalculator)) {
+    throw badRequest("verifyReasoning cannot be combined with assistedRetry or requireCalculator");
+  }
   return {
     categories, longSizes, longItems, concurrency, label, noiseFloor,
     ...(retry || {}),
     ...(r.boundedThinking === true ? { boundedThinking: true } : {}),
     ...(assistedRetry ? { assistedRetry: true } : {}),
     ...(requireCalculator ? { requireCalculator: true } : {}),
+    ...(verifyReasoning ? { verifyReasoning: true } : {}),
   };
 }
 
@@ -235,16 +249,43 @@ function requestBody(modelId, item, prompt) {
   return body;
 }
 
+export const VERIFY_REASONING_DIRECTIVE =
+  "Before choosing, check which facts are stated and which you assumed. " +
+  "Match the scope of the question. " +
+  "If several choices seem true, compare the strongest alternatives and choose the one that best answers the exact wording.";
+
+const MMLUPRO_FINAL_SUFFIX_RE =
+  /((?:\r?\n){2})(Think it through, then end your reply with a line 'Answer: <letter>'\.[ \t]*\r?\n?)$/;
+
+export function buildVerifyReasoningPrompt(basePrompt) {
+  const text = String(basePrompt ?? "");
+  const m = text.match(MMLUPRO_FINAL_SUFFIX_RE);
+  return m
+    ? `${text.slice(0, m.index)}${m[1]}${VERIFY_REASONING_DIRECTIVE}${m[1]}${m[2]}`
+    : `${text}\n\n${VERIFY_REASONING_DIRECTIVE}`;
+}
+
 /**
  * One item: request and score.
  * @returns {Promise<object>} item row
  */
-export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiKey = null, assistedRetry = false, requireCalculator = false, streamRequest = runStreamingRequest }) {
+export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiKey = null, assistedRetry = false, requireCalculator = false, verifyReasoning = false, streamRequest = runStreamingRequest }) {
+  if (typeof verifyReasoning !== "boolean") {
+    throw badRequest("verifyReasoning must be a boolean");
+  }
+  if (verifyReasoning && (assistedRetry || requireCalculator)) {
+    throw badRequest("verifyReasoning cannot be combined with assistedRetry or requireCalculator");
+  }
   const basePrompt = item.category === "long" ? buildLongPrompt(item) : item.prompt;
   const reserve = item.answerReserve || 0;
   const assisted = Boolean(assistedRetry && item.category === "mmlupro" && reserve && item.thinking);
   const requiredCalc = Boolean(assisted && requireCalculator);
-  const firstPrompt = assisted ? buildAssistedFirstPrompt(basePrompt, { requireCalculator: requiredCalc }) : basePrompt;
+  const verify = Boolean(verifyReasoning && item.category === "mmlupro" && reserve && item.thinking);
+  const firstPrompt = assisted
+    ? buildAssistedFirstPrompt(basePrompt, { requireCalculator: requiredCalc })
+    : verify
+      ? buildVerifyReasoningPrompt(basePrompt)
+      : basePrompt;
   const timeoutMs = timeoutMsForItem(item);
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
@@ -417,6 +458,11 @@ export function isResumable(record) {
     if (!Array.isArray(c.categories) || c.categories.length !== 1 || c.categories[0] !== "mmlupro") return false;
   }
   if (c.requireCalculator !== undefined && (c.requireCalculator !== true || c.assistedRetry !== true)) return false;
+  if (c.verifyReasoning !== undefined) {
+    if (c.verifyReasoning !== true || !c.retryOf || c.boundedThinking !== true) return false;
+    if (c.assistedRetry || c.requireCalculator) return false;
+    if (!Array.isArray(c.categories) || c.categories.length !== 1 || c.categories[0] !== "mmlupro") return false;
+  }
   const total = Number(record.progress?.total) || 0;
   const done = Number(record.progress?.done) || 0;
   return total > 0 && done < total && done > 0 && Array.isArray(record.results?.items);
@@ -579,7 +625,7 @@ export class QualityBenchManager {
       const p = Number(port);
       return list.find((j) => j.config?.port === p && j.results?.items?.length > 0) || list.find((j) => j.config?.port === p) || null;
     };
-    const standard = hist.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator);
+    const standard = hist.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator && !j.config?.verifyReasoning);
     if (port != null) {
       const match = pickPort(standard) || pickPort(hist);
       if (match) return withResumable(match);
@@ -609,7 +655,7 @@ export class QualityBenchManager {
   getFleetSummaries() {
     const out = [];
     for (const [sparkId, list] of this.historyBySpark.entries()) {
-      for (const j of list) if (!j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator) out.push({ ...summaryOf(j), sparkId });
+      for (const j of list) if (!j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator && !j.config?.verifyReasoning) out.push({ ...summaryOf(j), sparkId });
     }
     out.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
     return out;
@@ -651,7 +697,7 @@ export class QualityBenchManager {
     const job = knownJob || this.getJob(benchId);
     if (!job || job.sparkId !== sparkId) return { ok: false, reason: "missing" };
     if (job.status === "running") return { ok: false, reason: "running" };
-    if (job.config?.retryOf || job.config?.assistedRetry || job.config?.requireCalculator) return { ok: false, reason: "retry" };
+    if (job.config?.retryOf || job.config?.assistedRetry || job.config?.requireCalculator || job.config?.verifyReasoning) return { ok: false, reason: "retry" };
     const key = qualityFamilyKey(job.config?.modelId);
     if (!key) return { ok: false, reason: "no-model" };
     this.references[key] = { sparkId, benchId, modelId: job.config.modelId, pinnedAt: Date.now() };
@@ -927,6 +973,9 @@ export class QualityBenchManager {
     if (settings.assistedRetry && (categories.length !== 1 || categories[0] !== "mmlupro")) {
       throw badRequest("assistedRetry is only supported for mmlupro retry items");
     }
+    if (settings.verifyReasoning && (categories.length !== 1 || categories[0] !== "mmlupro")) {
+      throw badRequest("verifyReasoning is only supported for mmlupro retry items");
+    }
     const srcLongSizes = Array.isArray(sc.longSizes) ? QUALITY_LONG_SIZES.filter((s) => sc.longSizes.map(Number).includes(s)) : [];
     const longSizes = categories.includes("long")
       ? (srcLongSizes.length ? srcLongSizes : QUALITY_LONG_SIZES.filter((s) => selectedRows.some((r) => r.category === "long" && Number(r.size) === s)))
@@ -1099,7 +1148,7 @@ export class QualityBenchManager {
       throw err;
     }
     if (!isResumable(record)) {
-      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined || record.config?.assistedRetry !== undefined || record.config?.requireCalculator !== undefined;
+      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined || record.config?.assistedRetry !== undefined || record.config?.requireCalculator !== undefined || record.config?.verifyReasoning !== undefined;
       const err = new Error(
         record.status === "completed"
           ? "This run finished; nothing to resume"
@@ -1269,7 +1318,7 @@ export class QualityBenchManager {
   _updateSummary(job) {
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry || job.config.requireCalculator ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry || job.config.requireCalculator || job.config.verifyReasoning ? null : overallPct;
     // Early warning while the run is still going, so a model that ignores "thinking off" is
     // noticed after ten rows rather than after a wasted hour.
     job.results.warnings = thinkingWarnings(job.results.items);
@@ -1282,7 +1331,7 @@ export class QualityBenchManager {
     job.results.items.sort(bySuite);
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry || job.config.requireCalculator ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry || job.config.requireCalculator || job.config.verifyReasoning ? null : overallPct;
     job.results.warnings = thinkingWarnings(job.results.items, { final: true });
     // WP1 intervals: the overall's stratified bootstrap and the prompt-clustered long-recall interval.
     const intervals = qualityIntervals(job.results.items);
@@ -1377,6 +1426,10 @@ export class QualityBenchManager {
             if (rec?.backend && rec.backend !== "ds41-fast") throw new Error(`Assisted retry requires ds41-fast (got ${rec.backend})`);
             if (rec?.contextLength && rec.contextLength < 65536) throw new Error(`Assisted retry requires at least 65536 context tokens (got ${rec.contextLength})`);
           }
+          if (job.config.verifyReasoning) {
+            if (rec?.backend && rec.backend !== "ds41-fast") throw new Error(`Verify reasoning retry requires ds41-fast (got ${rec.backend})`);
+            if (rec?.contextLength && rec.contextLength < 65536) throw new Error(`Verify reasoning retry requires at least 65536 context tokens (got ${rec.contextLength})`);
+          }
         }
       }
       if (signal.aborted) {
@@ -1412,6 +1465,12 @@ export class QualityBenchManager {
         }
         if (job.config.assistedRetry && !items.every((it) => it.category === "mmlupro" && it.thinking && it.answerReserve > 0)) {
           throw new Error("Assisted retry is only available for bounded-thinking mmlupro items");
+        }
+        if (job.config.verifyReasoning && (job.config.assistedRetry || job.config.requireCalculator)) {
+          throw new Error("verifyReasoning cannot be combined with assistedRetry or requireCalculator");
+        }
+        if (job.config.verifyReasoning && !items.every((it) => it.category === "mmlupro" && it.thinking && it.answerReserve > 0)) {
+          throw new Error("Verify reasoning retry is only available for bounded-thinking mmlupro items");
         }
       }
       // WP2 fidelity: only where the probe measured prompt logprobs; distinguish definitive
@@ -1529,6 +1588,7 @@ export class QualityBenchManager {
                   apiKey: job._apiKey,
                   assistedRetry: Boolean(job.config.assistedRetry),
                   requireCalculator: Boolean(job.config.requireCalculator),
+                  verifyReasoning: Boolean(job.config.verifyReasoning),
                 });
               }
               job._inFlight -= 1;
