@@ -6,7 +6,7 @@ import { QUALITY_LABEL_MAX } from "../../shared/qualityBench.js";
 import { useQualityCategoryLabels } from "./qualityCategoryLabels";
 import { supportsMmluProCleanHints } from "./mmluProClean";
 import {
-  canAssistRetrySelection, isAssistedRetryJob, isRequiredCalcRetryJob, isRetryPresetItem, localMmluProReview, normalizeCalcDiagnostics, retryRowStatus, summarizeRetryComparison,
+  canAssistRetrySelection, isAssistedRetryJob, isRequiredCalcRetryJob, isRetryPresetItem, isVerifyReasoningRetryJob, localMmluProReview, normalizeCalcDiagnostics, retryRowStatus, summarizeRetryComparison,
   type LocalMmluProReviewConfidence, type LocalMmluProReviewReason, type RetryOutcome, type RetryRowStatus,
 } from "./qualityRetry";
 
@@ -57,6 +57,9 @@ export function useCalcDiagnosticFormatter() {
 
 export function AssistedRetryBadges({ job }: { job: Pick<QualityBenchJob, "config"> }) {
   const { t } = useTranslation("benchmarks");
+  if (isVerifyReasoningRetryJob(job)) {
+    return <span className="tag tag--info q-retry__assist-tag">{t("quality.retry.verifyBadge")}</span>;
+  }
   if (!isAssistedRetryJob(job)) return null;
   const required = isRequiredCalcRetryJob(job);
   return (
@@ -95,7 +98,7 @@ export function QualityRetryReview({
   canBound: boolean;
   submitting: boolean;
   onCancel: () => void;
-  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string, assistedRetry: boolean, requireCalculator: boolean) => void;
+  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string, assistedRetry: boolean, requireCalculator: boolean, verifyReasoning: boolean) => void;
 }) {
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
@@ -104,11 +107,13 @@ export function QualityRetryReview({
   const localReviewSupported = useMemo(() => supportsMmluProCleanHints(sourceJob), [sourceJob]);
   const policyGroup = useId();
   const requireCalcHintId = useId();
+  const verifyHintId = useId();
   const presetIds = useMemo(() => rows.filter(isRetryPresetItem).map((r) => r.id), [rows]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(presetIds));
   const [boundedThinking, setBoundedThinking] = useState(canBound);
   const [assistedRetry, setAssistedRetry] = useState(false);
   const [requireCalculator, setRequireCalculator] = useState(false);
+  const [verifyReasoning, setVerifyReasoning] = useState(false);
   const [label, setLabel] = useState("");
   const validSelected = useMemo(() => rows.filter((r) => selectedIds.has(r.id)).map((r) => r.id), [rows, selectedIds]);
   const hasMmluPro = useMemo(() => rows.some((r) => r.category === "mmlupro"), [rows]);
@@ -116,9 +121,11 @@ export function QualityRetryReview({
   useEffect(() => {
     if (!canAssist && assistedRetry) setAssistedRetry(false);
     if ((!canAssist || !assistedRetry) && requireCalculator) setRequireCalculator(false);
-  }, [canAssist, assistedRetry, requireCalculator]);
-  const assistedActive = canAssist && assistedRetry;
+    if (!canAssist && verifyReasoning) setVerifyReasoning(false);
+  }, [canAssist, assistedRetry, requireCalculator, verifyReasoning]);
+  const assistedActive = canAssist && assistedRetry && !verifyReasoning;
   const requireCalcActive = assistedActive && requireCalculator;
+  const verifyActive = canAssist && verifyReasoning && !assistedRetry && !requireCalculator;
   const presetActive =
     presetIds.length > 0 && validSelected.length === presetIds.length && presetIds.every((id) => selectedIds.has(id));
   const toggle = (id: string) =>
@@ -199,22 +206,31 @@ export function QualityRetryReview({
         </label>
       </div>
       {hasMmluPro && (
-        <div className="q-retry__assist">
-          <label className="q-retry__radio">
-            <input type="checkbox" name="assistedRetry" data-testid="assisted-retry-toggle" checked={assistedActive} disabled={submitting || !canAssist} onChange={(e) => { setAssistedRetry(e.target.checked); if (!e.target.checked) setRequireCalculator(false); }} />
-            <span>{t("quality.retry.assistedLabel")}</span>
-          </label>
-          <p className="bench-sheet__hint">{canAssist ? t("quality.retry.assistedHint") : t("quality.retry.assistedUnavailable")}</p>
-          {assistedActive && (
-            <div className="q-retry__assist-sub">
-              <label className="q-retry__radio">
-                <input type="checkbox" name="requireCalculator" data-testid="require-calculator-toggle" checked={requireCalcActive} disabled={submitting} aria-describedby={requireCalcHintId} onChange={(e) => setRequireCalculator(e.target.checked)} />
-                <span>{t("quality.retry.requireCalcLabel")}</span>
-              </label>
-              <p id={requireCalcHintId} className="bench-sheet__hint">{t("quality.retry.requireCalcHint")}</p>
-            </div>
-          )}
-        </div>
+        <>
+          <div className="q-retry__assist">
+            <label className="q-retry__radio">
+              <input type="checkbox" name="assistedRetry" data-testid="assisted-retry-toggle" checked={assistedActive} disabled={submitting || !canAssist} onChange={(e) => { setAssistedRetry(e.target.checked); if (e.target.checked) setVerifyReasoning(false); else setRequireCalculator(false); }} />
+              <span>{t("quality.retry.assistedLabel")}</span>
+            </label>
+            <p className="bench-sheet__hint">{canAssist ? t("quality.retry.assistedHint") : t("quality.retry.assistedUnavailable")}</p>
+            {assistedActive && (
+              <div className="q-retry__assist-sub">
+                <label className="q-retry__radio">
+                  <input type="checkbox" name="requireCalculator" data-testid="require-calculator-toggle" checked={requireCalcActive} disabled={submitting} aria-describedby={requireCalcHintId} onChange={(e) => setRequireCalculator(e.target.checked)} />
+                  <span>{t("quality.retry.requireCalcLabel")}</span>
+                </label>
+                <p id={requireCalcHintId} className="bench-sheet__hint">{t("quality.retry.requireCalcHint")}</p>
+              </div>
+            )}
+          </div>
+          <div className="q-retry__assist">
+            <label className="q-retry__radio">
+              <input type="checkbox" name="verifyReasoning" data-testid="verify-reasoning-toggle" checked={verifyActive} disabled={submitting || !canAssist} aria-describedby={verifyHintId} onChange={(e) => { setVerifyReasoning(e.target.checked); if (e.target.checked) { setAssistedRetry(false); setRequireCalculator(false); } }} />
+              <span>{t("quality.retry.verifyLabel")}</span>
+            </label>
+            <p id={verifyHintId} className="bench-sheet__hint">{canAssist ? t("quality.retry.verifyHint") : t("quality.retry.verifyUnavailable")}</p>
+          </div>
+        </>
       )}
       <div className="q-table-wrap q-retry__list">
         <table className="q-table">
@@ -259,8 +275,8 @@ export function QualityRetryReview({
         <button type="button" className="btn btn--sm btn--ghost" disabled={submitting} onClick={onCancel}>
           {t("dialog.cancel")}
         </button>
-        <button type="button" className="btn btn--sm btn--primary" disabled={submitting || !validSelected.length} onClick={() => onSubmit(validSelected, canBound && boundedThinking, label, assistedActive, requireCalcActive)}>
-          {submitting ? t("quality.starting") : requireCalcActive ? t("quality.retry.runAssistedRequired", { count: validSelected.length }) : assistedActive ? t("quality.retry.runAssisted", { count: validSelected.length }) : t("quality.retry.run", { count: validSelected.length })}
+        <button type="button" className="btn btn--sm btn--primary" disabled={submitting || !validSelected.length} onClick={() => onSubmit(validSelected, canBound && boundedThinking, label, assistedActive, requireCalcActive, verifyActive)}>
+          {submitting ? t("quality.starting") : verifyActive ? t("quality.retry.runVerify", { count: validSelected.length }) : requireCalcActive ? t("quality.retry.runAssistedRequired", { count: validSelected.length }) : assistedActive ? t("quality.retry.runAssisted", { count: validSelected.length }) : t("quality.retry.run", { count: validSelected.length })}
         </button>
       </div>
     </section>
@@ -284,6 +300,7 @@ export function QualityRetryComparison({
   const localReviewSupported = useMemo(() => supportsMmluProCleanHints(job), [job]);
   const isAssisted = isAssistedRetryJob(job);
   const isRequiredCalc = isRequiredCalcRetryJob(job);
+  const isVerify = isVerifyReasoningRetryJob(job);
   const parentId = job.config.retryOf ?? null;
   const [parentState, setParentState] = useState<{
     job: QualityBenchJob | null;
@@ -343,7 +360,7 @@ export function QualityRetryComparison({
           </button>
         ) : null}
       </div>
-      <p className="bench-sheet__hint">{isRequiredCalc ? t("quality.retry.assistedRequiredNotice") : isAssisted ? t("quality.retry.assistedNotice") : t("quality.retry.subsetNotice")}</p>
+      <p className="bench-sheet__hint">{isVerify ? t("quality.retry.verifyNotice") : isRequiredCalc ? t("quality.retry.assistedRequiredNotice") : isAssisted ? t("quality.retry.assistedNotice") : t("quality.retry.subsetNotice")}</p>
       {parentState.error && <p className="bench-sheet__error">{parentState.error}</p>}
       {parentId && (
         <p className="bench-sheet__hint">

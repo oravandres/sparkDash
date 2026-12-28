@@ -28,6 +28,9 @@ export const isAssistedRetryJob = (job: Pick<QualityBenchJob, "config"> | null |
 export const isRequiredCalcRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefined): boolean =>
   isAssistedRetryJob(job) && job?.config?.requireCalculator === true;
 
+export const isVerifyReasoningRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefined): boolean =>
+  isRetryJob(job) && job?.config?.verifyReasoning === true && job?.config?.assistedRetry !== true && job?.config?.requireCalculator !== true;
+
 export function canAssistRetrySelection(rows: readonly QualityItemResult[], selectedIds: Iterable<string>, canBound: boolean, boundedThinking: boolean): boolean {
   if (!canBound || !boundedThinking) return false;
   const idSet = new Set(selectedIds);
@@ -79,12 +82,15 @@ export function buildRetryRequest(
   label: string,
   assistedRetry = false,
   requireCalculator = false,
+  verifyReasoning = false,
 ): StartQualityBenchRequest {
   const idSet = new Set(selectedIds);
   const picked = retryableRows(sourceJob).filter((r) => idSet.has(r.id));
   const catSet = new Set(picked.map((r) => r.category));
-  const assist = Boolean(assistedRetry && boundedThinking && picked.length > 0 && picked.every((r) => r.category === "mmlupro"));
+  const eligibleMmlu = Boolean(boundedThinking && picked.length > 0 && picked.every((r) => r.category === "mmlupro"));
+  const assist = Boolean(assistedRetry && !verifyReasoning && eligibleMmlu);
   const reqCalc = Boolean(assist && requireCalculator);
+  const verify = Boolean(verifyReasoning && !assistedRetry && !requireCalculator && eligibleMmlu);
   const cfg = sourceJob.config;
   return {
     port: Number.isInteger(cfg.port) ? cfg.port : fallbackPort,
@@ -94,6 +100,7 @@ export function buildRetryRequest(
     boundedThinking,
     ...(assist ? { assistedRetry: true as const } : {}),
     ...(reqCalc ? { requireCalculator: true as const } : {}),
+    ...(verify ? { verifyReasoning: true as const } : {}),
     concurrency: cfg.concurrency,
     ...(catSet.has("long") && cfg.longSizes?.length ? { longSizes: cfg.longSizes, longItems: cfg.longItems } : {}),
     label: label.trim(),

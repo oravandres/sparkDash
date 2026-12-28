@@ -566,6 +566,8 @@ The last 30 runs per unit are kept in `config/quality-bench-history.json`, with 
 
 **Assisted MMLU-Pro retries.** Bounded subset retries on `ds41-fast` (64k+ context) offer an opt-in diagnostic mode kept separate from official scores, references and comparisons. By default the calculator is optional: the prompt lets the model either output plain `CALC:` lines for exact arithmetic before answering or answer directly. Alongside `assistedRetry: true`, users can opt in to `requireCalculator: true` for manually selected arithmetic questions so the model must request valid visible `CALC:` lines before answering. Answering early or without a valid calculation fails the item (`ok: false`, `calculatorRequiredUnmet: true`) separately from request errors and `max_tokens` cutoffs. New assisted rows add `calcDiagnostics` (`outcome`, `seen`, `rejected` and optional `reasoningSeen`, never raw text) alongside `calculationCount`, leaving standard and older rows unchanged.
 
+**Verify reasoning retries.** Bounded MMLU-Pro subset retries on `ds41-fast` (64k+ context) also offer an independent, off-by-default `verifyReasoning: true` diagnostic option, mutually exclusive with `assistedRetry` / `requireCalculator`. It adds a single generic reasoning check before the unchanged `Answer: <letter>` instruction without a calculator, extra model calls, answer hints or prior-output review, and keeps runs separate from official scores, standard retries, references and comparisons. Updated remote runners advertise `capabilities.verifyReasoning`; when an older remote runner lacks it, the dashboard rejects `verifyReasoning` start and resume requests before sending them while leaving legacy requests unchanged.
+
 <sub>Quality bench by Mia's AI Lab.</sub>
 
 ---

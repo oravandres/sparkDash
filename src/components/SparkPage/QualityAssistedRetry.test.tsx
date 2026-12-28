@@ -8,7 +8,7 @@ import { flush, render } from "../../testing/render";
 import { qualityHistoryRow } from "../bench/sparkdash/historyRows";
 import { QualityBenchDialog } from "./QualityBenchDialog";
 import { MMLU_PRO_CLEAN_FLAGS, MMLU_PRO_SUITE_V2_IDS, evaluateMmluProClean } from "./mmluProClean";
-import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, isRequiredCalcRetryJob, localMmluProReview, normalizeCalcDiagnostics, summarizeRetryComparison } from "./qualityRetry";
+import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, isRequiredCalcRetryJob, isVerifyReasoningRetryJob, localMmluProReview, normalizeCalcDiagnostics, summarizeRetryComparison } from "./qualityRetry";
 
 vi.mock("../../api/client", () => ({
   cancelQualityBench: vi.fn(), pauseQualityBench: vi.fn(), resumeQualityBench: vi.fn(), clearQualityBenchHistory: vi.fn(),
@@ -287,6 +287,144 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
       await act(() => setLocale("zh-CN"));
       for (const s of ["必用计算器", "未用计算器", "要求计算", "提前作答，未运行计算器（1 条 CALC 行）", "可选计算器"]) expect(container.textContent).toContain(s);
       expect(container.textContent).not.toContain("已采用最终答案");
+    } finally { await act(() => setLocale("en")); }
+    await act(async () => root.unmount());
+  });
+});
+
+function parentJob(): QualityBenchJob {
+  const items: QualityItemResult[] = [
+    makeRow("tok-rev-01", "tokenizer", { ok: false, reply: "bad", detail: "wrong" }),
+    makeRow("mmlupro-00001", "mmlupro", { ok: false, reply: "Answer: B", excerpt: "Answer: B", detail: "parsed B" }),
+    makeRow("mmlupro-12026", "mmlupro", { ok: false, finishReason: "length", reply: "", excerpt: "(no answer — reasoning only)", detail: "no 'Answer:' line" }),
+  ];
+  return {
+    benchId: "b-parent", sparkId: "s1", status: "completed", startedAt: 1_780_000_000_000, completedAt: 1_780_001_000_000, durationMs: 1_000_000, error: null,
+    engine: { probedAt: 1, capabilities: null, record: { backend: "ds41-fast", modelId: "DS41", contextLength: 1048576 } as NonNullable<QualityBenchJob["engine"]>["record"] },
+    config: { port: 18000, modelId: "DS41", contextLength: 1048576, suiteVersion: 2, scoringVersion: 7, profile: "full", categories: ["tokenizer", "mmlupro"], longSizes: [], longItems: 3, concurrency: 4, label: "parent" },
+    progress: { currentCategory: null, categoryDone: 0, categoryTotal: 0, done: items.length, total: items.length, message: "Done" },
+    results: { overallPct: 50, skippedLongSizes: [], itemCount: items.length, categories: { tokenizer: { passed: 0, total: 1, scored: 1, pct: 0, errors: 0, meanCompletionTokens: 10, hitMaxTokens: 0 }, mmlupro: { passed: 0, total: 2, scored: 1, pct: 0, errors: 0, truncated: 1, budgetLimited: true, meanCompletionTokens: 100, hitMaxTokens: 1 } }, items },
+  };
+}
+
+function verifyJob(parent: QualityBenchJob, label = ""): QualityBenchJob {
+  const items: QualityItemResult[] = [
+    makeRow("mmlupro-00001", "mmlupro", { ok: true, detail: "parsed A" }),
+    makeRow("mmlupro-12026", "mmlupro", { ok: false, detail: "parsed C" }),
+  ];
+  return {
+    ...parent, benchId: "b-verify-2", startedAt: 1_780_010_000_000, completedAt: 1_780_010_060_000, durationMs: 60_000,
+    config: { ...parent.config, profile: "custom", categories: ["mmlupro"], boundedThinking: true, retryOf: parent.benchId, retryItemIds: ["mmlupro-00001", "mmlupro-12026"], verifyReasoning: true, label },
+    progress: { currentCategory: null, categoryDone: 0, categoryTotal: 0, done: 2, total: 2, message: "Done" },
+    results: { overallPct: null, skippedLongSizes: [], itemCount: 2, categories: { mmlupro: { passed: 1, total: 2, scored: 2, pct: 50, errors: 0, meanCompletionTokens: 80, hitMaxTokens: 0 } }, items },
+  };
+}
+
+describe("Verify reasoning diagnostic MMLU-Pro retry", () => {
+  beforeEach(() => { vi.clearAllMocks(); vi.mocked(listQualityBenchFleet).mockResolvedValue({ runs: [], references: {} }); });
+
+  it("enforces verifyReasoning request contract and mutual exclusion in buildRetryRequest", () => {
+    const parent = parentJob();
+    for (const args of [
+      [["mmlupro-00001"], true, false, false, false],
+      [["mmlupro-00001"], false, false, false, true],
+      [["mmlupro-00001", "tok-rev-01"], true, false, false, true],
+      [["mmlupro-00001"], true, true, false, true],
+      [["mmlupro-00001"], true, false, true, true],
+    ] as const) {
+      const req = buildRetryRequest(parent, args[0], args[1], 18000, "DS41", "", args[2], args[3], args[4]);
+      expect(req).not.toHaveProperty("verifyReasoning");
+    }
+    const valid = buildRetryRequest(parent, ["mmlupro-00001"], true, 18000, "DS41", "check", false, false, true);
+    expect(valid).toMatchObject({ categories: ["mmlupro"], boundedThinking: true, verifyReasoning: true, retryItemIds: ["mmlupro-00001"], label: "check" });
+    expect(valid).not.toHaveProperty("assistedRetry");
+    expect(valid).not.toHaveProperty("requireCalculator");
+  });
+
+  it("gates verifyReasoning to bounded MMLU-Pro, keeps it mutually exclusive with assisted/calc, and clears stale state", async () => {
+    const parent = parentJob();
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(startQualityBench).mockResolvedValue({ ...verifyJob(parent), status: "running" });
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush();
+    await act(async () => btn(container, "Retry failed items").click());
+    const panel = container.querySelector(".q-retry") as HTMLElement;
+    const assistToggle = () => panel.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement;
+    const reqToggle = () => panel.querySelector('input[data-testid="require-calculator-toggle"]') as HTMLInputElement | null;
+    const verifyToggle = () => panel.querySelector('input[data-testid="verify-reasoning-toggle"]') as HTMLInputElement;
+    const tokBox = () => panel.querySelector('input[aria-label="Select tok-rev-01"]') as HTMLInputElement;
+    const policyRadio = (i: number) => panel.querySelectorAll('.q-retry__policy input[type="radio"]')[i] as HTMLInputElement;
+
+    // Off & disabled on mixed initial preset (tokenizer + mmlupro); explanation attached via aria-describedby.
+    expect([verifyToggle().checked, verifyToggle().disabled]).toEqual([false, true]);
+    const hintId = verifyToggle().getAttribute("aria-describedby");
+    expect(Boolean(hintId && panel.querySelector(`[id="${hintId}"]`)?.textContent?.includes("MMLU-Pro"))).toBe(true);
+
+    // Deselect tokenizer -> eligible; mutual exclusion with assisted + requireCalculator works in both directions.
+    await act(async () => tokBox().click());
+    expect([verifyToggle().checked, verifyToggle().disabled]).toEqual([false, false]);
+    await act(async () => assistToggle().click());
+    await act(async () => reqToggle()!.click());
+    expect([assistToggle().checked, reqToggle()!.checked, verifyToggle().checked]).toEqual([true, true, false]);
+    await act(async () => verifyToggle().click());
+    expect([verifyToggle().checked, assistToggle().checked, reqToggle()]).toEqual([true, false, null]);
+    expect(btn(panel, "Run verify-reasoning retry (1)")).toBeTruthy();
+    await act(async () => assistToggle().click());
+    expect([assistToggle().checked, verifyToggle().checked]).toEqual([true, false]);
+    await act(async () => verifyToggle().click());
+    expect([verifyToggle().checked, assistToggle().checked]).toEqual([true, false]);
+
+    // Eligibility changes clear verifyReasoning without stale re-check on return.
+    await act(async () => tokBox().click());
+    expect([verifyToggle().checked, verifyToggle().disabled]).toEqual([false, true]);
+    await act(async () => tokBox().click());
+    expect([verifyToggle().checked, verifyToggle().disabled]).toEqual([false, false]);
+    await act(async () => verifyToggle().click());
+    await act(async () => policyRadio(1).click());
+    expect([verifyToggle().checked, verifyToggle().disabled]).toEqual([false, true]);
+    await act(async () => policyRadio(0).click());
+    expect([verifyToggle().checked, verifyToggle().disabled]).toEqual([false, false]);
+
+    // Submit sends verifyReasoning: true only (no assistedRetry / requireCalculator).
+    await act(async () => verifyToggle().click());
+    await act(async () => btn(panel, "Run verify-reasoning retry (1)").click());
+    expect(startQualityBench).toHaveBeenCalledWith("s1", {
+      port: 18000, categories: ["mmlupro"], retryOf: "b-parent", retryItemIds: ["mmlupro-12026"],
+      boundedThinking: true, verifyReasoning: true, concurrency: 4, label: "", modelId: "DS41",
+    });
+    await act(async () => root.unmount());
+
+    // Low context (<64k) keeps toggle disabled.
+    const lowCtx = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={32768} engine="ds41-fast" />);
+    await flush();
+    await act(async () => btn(lowCtx.container, "Retry failed items").click());
+    expect((lowCtx.container.querySelector('input[data-testid="verify-reasoning-toggle"]') as HTMLInputElement).disabled).toBe(true);
+    await act(async () => lowCtx.root.unmount());
+  });
+
+  it("distinctly labels verifyReasoning results and history in English and zh-CN without calculator stats", async () => {
+    const parent = parentJob();
+    const verified = verifyJob(parent);
+    const customLabeled = verifyJob(parent, "my-check");
+    expect([isVerifyReasoningRetryJob(verified), isVerifyReasoningRetryJob(parent), isVerifyReasoningRetryJob({ ...verified, config: { ...verified.config, assistedRetry: true } })]).toEqual([true, false, false]);
+    expect(qualityHistoryRow(verified)).toMatchObject({ label: "Verify reasoning", headline: "1/2", comparable: false });
+    expect(qualityHistoryRow(verified).detail).toContain("Verify reasoning");
+    expect(qualityHistoryRow(verified).detail).not.toContain("Assisted diagnostic");
+    expect(qualityHistoryRow(customLabeled)).toMatchObject({ label: "my-check", comparable: false });
+    expect(qualityHistoryRow(customLabeled).detail).toContain("Verify reasoning");
+
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: verified, history: [verified, parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush(); await flush();
+    expect(container.textContent).toContain("Verify reasoning");
+    expect(container.textContent).toContain("Diagnostic bounded MMLU-Pro retry with reasoning verification prompt");
+    expect(container.textContent).not.toContain("Assisted diagnostic");
+    expect(container.textContent).not.toContain("Calculations");
+    try {
+      await act(() => setLocale("zh-CN"));
+      expect(container.textContent).toContain("核验推理");
+      expect(container.textContent).toContain("诊断用限额思考 MMLU-Pro 核验推理重试");
     } finally { await act(() => setLocale("en")); }
     await act(async () => root.unmount());
   });
