@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { isolatedConfigEnv } from "./isolatedEnv.js";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -26,9 +26,20 @@ test("GET /metrics answers 404 while off and Prometheus text once enabled", asyn
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const sparksPath = path.join(tmp, "sparks.json");
   await writeFile(sparksPath, '{"sparks":[]}\n');
+  const repoRoot = path.resolve(import.meta.dirname, "../..");
+  const appRoot = path.join(tmp, ".local", "sparkdash");
+  const distDir = path.join(appRoot, "dist");
+  const indexHtml = "<!doctype html><title>sparkdash</title>\n";
+  const dotfile = "hidden-dotfile-secret\n";
+  await mkdir(distDir, { recursive: true });
+  for (const entry of ["server", "src", "node_modules", "package.json"]) {
+    await symlink(path.join(repoRoot, entry), path.join(appRoot, entry));
+  }
+  await writeFile(path.join(distDir, "index.html"), indexHtml);
+  await writeFile(path.join(distDir, ".secret"), dotfile);
   const port = await freePort();
-  const child = spawn(process.execPath, ["server/index.js"], {
-    cwd: path.resolve(import.meta.dirname, "../.."),
+  const child = spawn(process.execPath, ["--preserve-symlinks-main", "server/index.js"], {
+    cwd: appRoot,
     env: {
       ...process.env,
       ...isolatedConfigEnv(tmp),
@@ -46,7 +57,11 @@ test("GET /metrics answers 404 while off and Prometheus text once enabled", asyn
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  t.after(() => child.kill("SIGTERM"));
+  const exited = once(child, "exit");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await exited;
+  });
 
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
@@ -82,4 +97,17 @@ test("GET /metrics answers 404 while off and Prometheus text once enabled", asyn
   const body = await on.text();
   assert.match(body, /^# HELP sparkdash_up /);
   assert.match(body, /\n# TYPE sparkdash_up gauge\n$/);
+
+  await t.test("SPA fallback serves direct routes under a hidden parent without exposing dotfiles", async () => {
+    for (const route of ["/", "/bench/quality", "/bench/decode"]) {
+      const res = await fetch(`${base}${route}`);
+      assert.equal(res.status, 200, `${route} returned ${res.status}`);
+      assert.match(res.headers.get("content-type") || "", /^text\/html\b/i);
+      assert.equal(await res.text(), indexHtml);
+    }
+
+    const hidden = await fetch(`${base}/.secret`);
+    assert.equal(hidden.status, 200);
+    assert.equal(await hidden.text(), indexHtml, "dotfile inside dist must not be served");
+  });
 });
