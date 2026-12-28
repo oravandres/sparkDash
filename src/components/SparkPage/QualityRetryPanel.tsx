@@ -6,7 +6,7 @@ import { QUALITY_LABEL_MAX } from "../../shared/qualityBench.js";
 import { useQualityCategoryLabels } from "./qualityCategoryLabels";
 import { supportsMmluProCleanHints } from "./mmluProClean";
 import {
-  canAssistRetrySelection, isAssistedRetryJob, isRetryPresetItem, localMmluProReview, normalizeCalcDiagnostics, retryRowStatus, summarizeRetryComparison,
+  canAssistRetrySelection, isAssistedRetryJob, isRequiredCalcRetryJob, isRetryPresetItem, localMmluProReview, normalizeCalcDiagnostics, retryRowStatus, summarizeRetryComparison,
   type LocalMmluProReviewConfidence, type LocalMmluProReviewReason, type RetryOutcome, type RetryRowStatus,
 } from "./qualityRetry";
 
@@ -26,7 +26,7 @@ export function useLocalMmluProReviewLabels(): { reasons: Record<LocalMmluProRev
 
 export function useCalcDiagnosticFormatter() {
   const { t } = useTranslation("benchmarks");
-  return (calculationCount: number | undefined, rawDiag: QualityCalcDiagnostics | null | undefined): string[] => {
+  return (calculationCount: number | undefined, rawDiag: QualityCalcDiagnostics | null | undefined, calculatorRequiredUnmet = false): string[] => {
     const count = typeof calculationCount === "number" && calculationCount > 0 ? calculationCount : 0;
     const diag = normalizeCalcDiagnostics(rawDiag);
     if (!diag) return count > 0 ? [t("quality.retry.rowCalcs", { count })] : [];
@@ -41,9 +41,13 @@ export function useCalcDiagnosticFormatter() {
     else if (diag.outcome === "invalid") parts.push(diag.rejected > 0 ? t("quality.retry.calcInvalidCount", { count: diag.rejected }) : t("quality.retry.calcInvalid"));
     else if (diag.outcome === "final") {
       parts.push(
-        diag.seen > 0 && diag.rejected > 0 ? t("quality.retry.calcFinalMixed", { count: diag.seen, rejected: diag.rejected })
-          : diag.seen > 0 ? t("quality.retry.calcFinalSeen", { count: diag.seen })
-          : t("quality.retry.calcFinal"),
+        calculatorRequiredUnmet
+          ? diag.seen > 0 && diag.rejected > 0 ? t("quality.retry.calcFinalUnmetMixed", { count: diag.seen, rejected: diag.rejected })
+            : diag.seen > 0 ? t("quality.retry.calcFinalUnmetSeen", { count: diag.seen })
+            : t("quality.retry.calcFinalUnmet")
+          : diag.seen > 0 && diag.rejected > 0 ? t("quality.retry.calcFinalMixed", { count: diag.seen, rejected: diag.rejected })
+            : diag.seen > 0 ? t("quality.retry.calcFinalSeen", { count: diag.seen })
+            : t("quality.retry.calcFinal"),
       );
     } else if (diag.outcome === "blocked") parts.push(t("quality.retry.calcBlocked"));
     if (diag.reasoningSeen && diag.reasoningSeen > 0) parts.push(t("quality.retry.calcReasoning", { count: diag.reasoningSeen }));
@@ -51,11 +55,26 @@ export function useCalcDiagnosticFormatter() {
   };
 }
 
+export function AssistedRetryBadges({ job }: { job: Pick<QualityBenchJob, "config"> }) {
+  const { t } = useTranslation("benchmarks");
+  if (!isAssistedRetryJob(job)) return null;
+  const required = isRequiredCalcRetryJob(job);
+  return (
+    <>
+      <span className="tag tag--warn q-retry__assist-tag">{t("quality.retry.assistedBadge")}</span>
+      <span className={`tag${required ? " tag--acc" : ""} q-retry__assist-tag`}>
+        {required ? t("quality.retry.calcRequiredBadge") : t("quality.retry.calcOptionalBadge")}
+      </span>
+    </>
+  );
+}
+
 function useRetryStatusLabels(): Record<RetryRowStatus, string> {
   const { t } = useTranslation("benchmarks");
   return {
     pass: t("quality.retry.statusPass"),
     wrong: t("quality.retry.statusWrong"),
+    calcUnmet: t("quality.retry.statusCalcUnmet"),
     emptyCutoff: t("quality.retry.statusEmptyCutoff"),
     cutoff: t("quality.retry.statusCutoff"),
     error: t("quality.retry.statusError"),
@@ -76,7 +95,7 @@ export function QualityRetryReview({
   canBound: boolean;
   submitting: boolean;
   onCancel: () => void;
-  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string, assistedRetry: boolean) => void;
+  onSubmit: (selectedIds: string[], boundedThinking: boolean, label: string, assistedRetry: boolean, requireCalculator: boolean) => void;
 }) {
   const { t } = useTranslation("benchmarks");
   const qualityCategories = useQualityCategoryLabels();
@@ -84,16 +103,22 @@ export function QualityRetryReview({
   const localReviewLabels = useLocalMmluProReviewLabels();
   const localReviewSupported = useMemo(() => supportsMmluProCleanHints(sourceJob), [sourceJob]);
   const policyGroup = useId();
+  const requireCalcHintId = useId();
   const presetIds = useMemo(() => rows.filter(isRetryPresetItem).map((r) => r.id), [rows]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(presetIds));
   const [boundedThinking, setBoundedThinking] = useState(canBound);
   const [assistedRetry, setAssistedRetry] = useState(false);
+  const [requireCalculator, setRequireCalculator] = useState(false);
   const [label, setLabel] = useState("");
   const validSelected = useMemo(() => rows.filter((r) => selectedIds.has(r.id)).map((r) => r.id), [rows, selectedIds]);
   const hasMmluPro = useMemo(() => rows.some((r) => r.category === "mmlupro"), [rows]);
   const canAssist = useMemo(() => canAssistRetrySelection(rows, validSelected, canBound, boundedThinking), [rows, validSelected, canBound, boundedThinking]);
-  useEffect(() => { if (!canAssist && assistedRetry) setAssistedRetry(false); }, [canAssist, assistedRetry]);
+  useEffect(() => {
+    if (!canAssist && assistedRetry) setAssistedRetry(false);
+    if ((!canAssist || !assistedRetry) && requireCalculator) setRequireCalculator(false);
+  }, [canAssist, assistedRetry, requireCalculator]);
   const assistedActive = canAssist && assistedRetry;
+  const requireCalcActive = assistedActive && requireCalculator;
   const presetActive =
     presetIds.length > 0 && validSelected.length === presetIds.length && presetIds.every((id) => selectedIds.has(id));
   const toggle = (id: string) =>
@@ -176,10 +201,19 @@ export function QualityRetryReview({
       {hasMmluPro && (
         <div className="q-retry__assist">
           <label className="q-retry__radio">
-            <input type="checkbox" name="assistedRetry" data-testid="assisted-retry-toggle" checked={assistedActive} disabled={submitting || !canAssist} onChange={(e) => setAssistedRetry(e.target.checked)} />
+            <input type="checkbox" name="assistedRetry" data-testid="assisted-retry-toggle" checked={assistedActive} disabled={submitting || !canAssist} onChange={(e) => { setAssistedRetry(e.target.checked); if (!e.target.checked) setRequireCalculator(false); }} />
             <span>{t("quality.retry.assistedLabel")}</span>
           </label>
           <p className="bench-sheet__hint">{canAssist ? t("quality.retry.assistedHint") : t("quality.retry.assistedUnavailable")}</p>
+          {assistedActive && (
+            <div className="q-retry__assist-sub">
+              <label className="q-retry__radio">
+                <input type="checkbox" name="requireCalculator" data-testid="require-calculator-toggle" checked={requireCalcActive} disabled={submitting} aria-describedby={requireCalcHintId} onChange={(e) => setRequireCalculator(e.target.checked)} />
+                <span>{t("quality.retry.requireCalcLabel")}</span>
+              </label>
+              <p id={requireCalcHintId} className="bench-sheet__hint">{t("quality.retry.requireCalcHint")}</p>
+            </div>
+          )}
         </div>
       )}
       <div className="q-table-wrap q-retry__list">
@@ -225,8 +259,8 @@ export function QualityRetryReview({
         <button type="button" className="btn btn--sm btn--ghost" disabled={submitting} onClick={onCancel}>
           {t("dialog.cancel")}
         </button>
-        <button type="button" className="btn btn--sm btn--primary" disabled={submitting || !validSelected.length} onClick={() => onSubmit(validSelected, canBound && boundedThinking, label, assistedActive)}>
-          {submitting ? t("quality.starting") : assistedActive ? t("quality.retry.runAssisted", { count: validSelected.length }) : t("quality.retry.run", { count: validSelected.length })}
+        <button type="button" className="btn btn--sm btn--primary" disabled={submitting || !validSelected.length} onClick={() => onSubmit(validSelected, canBound && boundedThinking, label, assistedActive, requireCalcActive)}>
+          {submitting ? t("quality.starting") : requireCalcActive ? t("quality.retry.runAssistedRequired", { count: validSelected.length }) : assistedActive ? t("quality.retry.runAssisted", { count: validSelected.length }) : t("quality.retry.run", { count: validSelected.length })}
         </button>
       </div>
     </section>
@@ -249,6 +283,7 @@ export function QualityRetryComparison({
   const formatCalcDiag = useCalcDiagnosticFormatter();
   const localReviewSupported = useMemo(() => supportsMmluProCleanHints(job), [job]);
   const isAssisted = isAssistedRetryJob(job);
+  const isRequiredCalc = isRequiredCalcRetryJob(job);
   const parentId = job.config.retryOf ?? null;
   const [parentState, setParentState] = useState<{
     job: QualityBenchJob | null;
@@ -300,7 +335,7 @@ export function QualityRetryComparison({
           <span className="q-note-tag">
             {job.config.boundedThinking ? t("quality.boundedThinking") : t("quality.retry.policyOriginal")}
           </span>
-          {isAssisted && <span className="tag tag--warn q-retry__assist-tag">{t("quality.retry.assistedBadge")}</span>}
+          <AssistedRetryBadges job={job} />
         </div>
         {parentId && parentState.job && onOpenParent ? (
           <button type="button" className="btn btn--sm btn--ghost" onClick={() => onOpenParent(parentId)}>
@@ -308,7 +343,7 @@ export function QualityRetryComparison({
           </button>
         ) : null}
       </div>
-      <p className="bench-sheet__hint">{isAssisted ? t("quality.retry.assistedNotice") : t("quality.retry.subsetNotice")}</p>
+      <p className="bench-sheet__hint">{isRequiredCalc ? t("quality.retry.assistedRequiredNotice") : isAssisted ? t("quality.retry.assistedNotice") : t("quality.retry.subsetNotice")}</p>
       {parentState.error && <p className="bench-sheet__error">{parentState.error}</p>}
       {parentId && (
         <p className="bench-sheet__hint">
@@ -350,6 +385,12 @@ export function QualityRetryComparison({
               <b>{summary.carriedDrafts}/{summary.total}</b>
             </div>
           </>
+        )}
+        {(isRequiredCalc || summary.calculatorUnmet > 0) && (
+          <div className="q-fid__stat">
+            <span className="eyebrow">{t("quality.retry.calcUnmetStat")}</span>
+            <b className={summary.calculatorUnmet > 0 ? "is-down" : ""}>{summary.calculatorUnmet}</b>
+          </div>
         )}
       </div>
       {summary.byCategory.length > 0 && (
@@ -402,7 +443,7 @@ export function QualityRetryComparison({
                     <td className={`q-retry__st q-retry__st--${r.after}`}>{statusLabels[r.after]}</td>
                     <td className={r.outcome === "recovered" ? "is-ok" : "is-no"}>{outcomeLabels[r.outcome]}</td>
                     <td className="q-table__note">
-                      {[r.detail, r.answerFallback ? t("quality.usedReserve", { n: r.answerReserve }) : null, ...formatCalcDiag(r.calculationCount, r.calcDiagnostics), r.carriedDraft ? t("quality.retry.rowCarriedDraft") : null].filter(Boolean).join(" · ")}
+                      {[r.detail, r.calculatorRequiredUnmet ? t("quality.retry.rowCalcUnmet") : null, r.answerFallback ? t("quality.usedReserve", { n: r.answerReserve }) : null, ...formatCalcDiag(r.calculationCount, r.calcDiagnostics, r.calculatorRequiredUnmet), r.carriedDraft ? t("quality.retry.rowCarriedDraft") : null].filter(Boolean).join(" · ")}
                       {localNote && <span className="q-retry__local-note">{t("quality.localReview.itemHint", { reason: localReviewLabels.reasons[localNote.reason], confidence: localReviewLabels.confidence[localNote.confidence] })}</span>}
                     </td>
                   </tr>

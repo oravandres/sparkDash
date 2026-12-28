@@ -215,17 +215,27 @@ export function buildCalcDiagnostics({ usable, hasFinalAnswer, calc, reasoning =
   };
 }
 
-export function buildAssistedFirstPrompt(basePrompt) {
+export const CALC_REQUIRED_DIRECTIVE =
+  "REQUIRED FIRST-TURN PROTOCOL FOR THIS PROBLEM (overrides any optional instruction above): " +
+  "You MUST use the calculator on this first turn even if you feel confident computing mentally. " +
+  "Do NOT output 'Answer: <letter>', a final option letter, or a final choice on this turn. " +
+  "Output ONLY up to 4 plain lines formatted as 'CALC: <expression>' " +
+  "(one expression per line, no markdown fences, no extra prose, and no final answer). " +
+  "Each expression must use only pure numbers, parentheses, scientific notation, +, -, *, /, and ^ (or **) — " +
+  "no variables, units, or function names. " +
+  "After the calculator returns exact values, you will give your final 'Answer: <letter>' on the next turn.";
+
+export function buildAssistedFirstPrompt(basePrompt, { requireCalculator = false } = {}) {
   const stem = String(basePrompt ?? "").replace(MMLUPRO_FINAL_SUFFIX_RE, "");
-  return (
+  const optional =
     `${stem}\n\n` +
     "Think it through, then make ONE of two exclusive choices:\n" +
     "If exact arithmetic is needed before choosing a letter, defer your answer until you receive the computed results and output ONLY up to 4 plain CALC: lines, " +
     "one arithmetic expression per line, using only numbers, parentheses, scientific notation, +, -, *, /, and ^ (or **), " +
     "with no option letters, no 'Answer:' line, no units, no variable assignments or '=', and no markdown, bullets, or numbering. Example:\n" +
     "CALC: (12 + 8) / 5\n" +
-    "Otherwise, answer directly without any CALC: lines and end your reply with a line 'Answer: <letter>'."
-  );
+    "Otherwise, answer directly without any CALC: lines and end your reply with a line 'Answer: <letter>'.";
+  return requireCalculator ? `${optional}\n\n${CALC_REQUIRED_DIRECTIVE}` : optional;
 }
 
 export function buildAssistedCalcReservePrompt(basePrompt, results, notes) {

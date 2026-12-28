@@ -20,6 +20,7 @@ import { formatContextSize, parseContextSize } from "../src/shared/prefillBench.
 import { PREFILL_RESERVE_TOKENS, sizeFitsContext } from "../src/shared/contextFit.js";
 
 export const RUNNER_PROTOCOL_VERSION = 1;
+const RUNNER_CAPABILITIES = Object.freeze({ requireCalculator: true });
 const MAX_REQUEST_BYTES = 256 * 1024;
 const BENCH_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const FORBIDDEN_FIELDS = [
@@ -314,7 +315,7 @@ export function createBenchRunnerServer({ runnerId, dataDir, targetHost, targetP
 
     if (method === "GET" && pathname === "/v1/health") {
       const act = activeInfo();
-      return [200, { ok: true, version: RUNNER_PROTOCOL_VERSION, runnerId, displayPort, activeKind: act.kind, activeBenchId: act.job?.benchId ?? null, activeCount: act.job ? 1 : 0, pid: process.pid, uptimeMs: Date.now() - startedAt }];
+      return [200, { ok: true, version: RUNNER_PROTOCOL_VERSION, runnerId, displayPort, capabilities: RUNNER_CAPABILITIES, activeKind: act.kind, activeBenchId: act.job?.benchId ?? null, activeCount: act.job ? 1 : 0, pid: process.pid, uptimeMs: Date.now() - startedAt }];
     }
 
     if (method === "GET" && pathname === "/v1/state") {
@@ -325,6 +326,7 @@ export function createBenchRunnerServer({ runnerId, dataDir, targetHost, targetP
         version: RUNNER_PROTOCOL_VERSION,
         runnerId,
         displayPort,
+        capabilities: RUNNER_CAPABILITIES,
         decode: { active: decode.getActive(runnerId), last: decode.getLast(runnerId, displayPort), history: decode.getHistory(runnerId) },
         prefill: { active: prefill.getActive(runnerId), last: prefill.getLast(runnerId, displayPort), history: prefill.getHistory(runnerId) },
         quality: { active: quality.getActive(runnerId), last: qLastId ? qHistory.find((h) => h.benchId === qLastId) ?? null : null, history: qHistory },

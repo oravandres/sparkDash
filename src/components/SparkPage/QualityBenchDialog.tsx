@@ -78,7 +78,7 @@ import {
 import { compareDivergence } from "../../shared/qualityDivergence.js";
 import { plainVerdict, type AreaVerdict } from "./qualityVerdict";
 import { QUALITY_CATEGORY_INFO } from "./qualityCategoryInfo";
-import { QualityRetryComparison, QualityRetryReview, useCalcDiagnosticFormatter, useLocalMmluProReviewLabels } from "./QualityRetryPanel";
+import { AssistedRetryBadges, QualityRetryComparison, QualityRetryReview, useCalcDiagnosticFormatter, useLocalMmluProReviewLabels } from "./QualityRetryPanel";
 import { MmluProCleanDetails, useMmluProCleanLabels } from "./MmluProCleanDetails";
 import {
   MMLU_PRO_CLEAN_VERSION,
@@ -86,7 +86,7 @@ import {
   mmluProCleanFlag,
   supportsMmluProCleanHints,
 } from "./mmluProClean";
-import { buildRetryRequest, canBoundRetryTarget, isAssistedRetryJob, isRetryJob, localMmluProReview, retryableRows } from "./qualityRetry";
+import { buildRetryRequest, canBoundRetryTarget, isAssistedRetryJob, isRequiredCalcRetryJob, isRetryJob, localMmluProReview, retryableRows } from "./qualityRetry";
 import { HistoryTable, PageCard, PageEmpty, PageLayout } from "../bench/sparkdash/pageParts";
 import { qualityHistoryRow, qualityThinkingProfile, type QualityThinkingProfile } from "../bench/sparkdash/historyRows";
 import { formatContextSize } from "../../shared/prefillBench.js";
@@ -316,7 +316,7 @@ function buildShareText(
   const overall = overallOf(job);
   lines.push(
     isRetryJob(job)
-      ? `${isAssistedRetryJob(job) ? "Assisted diagnostic retry subset" : "Retry subset"} (${job.config.retryItemIds?.length ?? job.results.items?.length ?? 0} items from ${job.config.retryOf || "parent"}) — not a full-suite overall`
+      ? `${isRequiredCalcRetryJob(job) ? "Assisted diagnostic retry subset (calculator required)" : isAssistedRetryJob(job) ? "Assisted diagnostic retry subset (calculator optional)" : "Retry subset"} (${job.config.retryItemIds?.length ?? job.results.items?.length ?? 0} items from ${job.config.retryOf || "parent"}) — not a full-suite overall`
       : overall.pct == null
         ? `Partial run (${Object.keys(job.results.categories ?? {}).map((c) => QUALITY_CATEGORY_LABELS[c as QualityCategory]).join(", ")}) — no headline overall`
         : `Overall ${pct(overall.pct)}${overall.ci ? ` (95% CI ${formatCi(overall.ci)})` : ""} (mean of category %, ${jobProfile(job)} profile)`
@@ -1331,6 +1331,7 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
             <tbody>
               {shown.map((it) => {
                 const why = qualityRowUnscored(it);
+                const calcUnmet = !it.ok && !why && it.calculatorRequiredUnmet === true;
                 const review = qualityReviewReason(it.id, job.config.suiteVersion);
                 const cleanFlag = cleanHintsSupported
                   ? mmluProCleanFlag(it.id, job.config.suiteVersion, it.category)
@@ -1343,12 +1344,13 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
                     <td className="whitespace-nowrap py-1 pr-2 font-tabular text-muted">{it.id}</td>
                     <td
                       className={`py-1 pr-2 font-semibold ${it.ok ? "text-success" : why ? "text-muted" : "text-danger"}`}
-                      title={unscoredTitle(why)}
+                      title={calcUnmet ? t("quality.retry.calcUnmetTitle") : unscoredTitle(why)}
                     >
                       {it.ok ? "✓" : why === "error" ? "err" : why === "truncated" ? "cut" : why === "disputed" ? "n/a" : "✗"}
                     </td>
                     <td className="py-1 break-words text-text [overflow-wrap:anywhere]">
                       {it.error ? <span className="text-danger">{it.error}</span> : it.excerpt}
+                      {calcUnmet && <span className="block text-xs text-danger">{t("quality.retry.rowCalcUnmet")}</span>}
                       {review && <span className="block text-xs text-muted">{t("quality.flagged")} · {reviewReasons[review]}</span>}
                       {cleanFlag && (
                         <span className="block text-xs text-muted">
@@ -1368,7 +1370,7 @@ function ItemTable({ job }: { job: QualityBenchJob }) {
                         </span>
                       )}
                       {it.answerFallback && <span className="block text-xs text-muted">{t("quality.usedReserve", { n: it.answerReserve })}</span>}
-                      {formatCalcDiag(it.calculationCount, it.calcDiagnostics).map((line, i) => (
+                      {formatCalcDiag(it.calculationCount, it.calcDiagnostics, calcUnmet).map((line, i) => (
                         <span key={i} className="block text-xs text-muted">{line}</span>
                       ))}
                       {it.carriedDraft && <span className="block text-xs text-muted">{t("quality.retry.rowCarriedDraft")}</span>}
@@ -1528,6 +1530,7 @@ export function QualityBenchDialog({
   const historyLabels = {
     peakAt: t("history.peakAt"), streamAtOne: t("history.streamAtOne"), startContext: t("history.startContext"), bestAt: t("history.bestAt"),
     category: t("history.category"), categories: t("history.categories"), retrySubset: t("history.retrySubset"), assistedRetry: t("history.assistedRetry"),
+    assistedOptionalCalc: t("history.assistedOptionalCalc"), assistedRequiredCalc: t("history.assistedRequiredCalc"),
     profileBounded: t("history.profileBounded"), profileStandard: t("history.profileStandard"), profileFidelityOnly: t("history.profileFidelityOnly"),
   };
   const isPage = variant === "page";
@@ -1865,10 +1868,11 @@ export function QualityBenchDialog({
   const canRetryJob = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && !starting && retryCandidates.length > 0);
   const handleOpenRetryReview = () => { if (job && canRetryJob) { setError(null); setRetryReviewJobId(job.benchId); } };
 
-  const handleStartRetry = async (selectedIds: string[], retryBounded: boolean, labelText: string, retryAssisted: boolean) => {
+  const handleStartRetry = async (selectedIds: string[], retryBounded: boolean, labelText: string, retryAssisted: boolean, retryRequireCalc = false) => {
     if (!job || retryReviewJobId !== job.benchId || currentIsRetry || startLockRef.current || isRunning) return;
     const bounded = canBoundRetry && retryBounded;
-    const req = buildRetryRequest(job, selectedIds, bounded, benchPort, modelId, labelText, bounded && retryAssisted);
+    const assisted = bounded && retryAssisted;
+    const req = buildRetryRequest(job, selectedIds, bounded, benchPort, modelId, labelText, assisted, assisted && retryRequireCalc);
     if (!req.retryItemIds?.length) return;
     startLockRef.current = true; setStarting(true); setError(null);
     try {
@@ -2333,7 +2337,7 @@ export function QualityBenchDialog({
                 <div className="q-retry__badges">
                   <span className="q-ref-badge">{t("quality.retry.subsetBadge", { count: job.config.retryItemIds?.length ?? job.progress.total })}</span>
                   <ProfileBadge job={job} />
-                  {isAssistedRetryJob(job) && <span className="tag tag--warn q-retry__assist-tag">{t("quality.retry.assistedBadge")}</span>}
+                  <AssistedRetryBadges job={job} />
                 </div>
               ) : (
                 <div className="q-profile-row"><span>{t("quality.thinkingProfile")}</span><ProfileBadge job={job} /></div>
@@ -2354,7 +2358,7 @@ export function QualityBenchDialog({
                   {statusLabel(job.status)}
                 </span>
                 <ProfileBadge job={job} />
-                {isAssistedRetryJob(job) && <span className="tag tag--warn q-retry__assist-tag">{t("quality.retry.assistedBadge")}</span>}
+                <AssistedRetryBadges job={job} />
                 <span className="bench-status-meta">
                   {new Date(job.startedAt).toLocaleString()} · {formatDuration(job.durationMs)}
                 </span>
@@ -2365,7 +2369,7 @@ export function QualityBenchDialog({
               <EngineLine job={job} />
               <RunWarnings job={job} />
 
-              {retryReviewOpen && <QualityRetryReview key={job.benchId} sourceJob={job} rows={retryCandidates} canBound={canBoundRetry} submitting={starting} onCancel={() => setRetryReviewJobId(null)} onSubmit={(ids, bounded, lbl, assisted) => void handleStartRetry(ids, bounded, lbl, assisted)} />}
+              {retryReviewOpen && <QualityRetryReview key={job.benchId} sourceJob={job} rows={retryCandidates} canBound={canBoundRetry} submitting={starting} onCancel={() => setRetryReviewJobId(null)} onSubmit={(ids, bounded, lbl, assisted, reqCalc) => void handleStartRetry(ids, bounded, lbl, assisted, reqCalc)} />}
 
               {currentIsRetry ? (
                 <><QualityRetryComparison sparkId={sparkId} job={job} onOpenParent={handleView} />{hasItems && <ItemTable job={job} />}</>

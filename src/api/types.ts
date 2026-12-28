@@ -2565,6 +2565,8 @@ export interface QualityBenchConfig {
   retryItemIds?: string[];
   /** Opt-in diagnostic assisted retry (bounded MMLU-Pro only); omitted when off. */
   assistedRetry?: true;
+  /** Opt-in strict calculator protocol alongside assistedRetry: true; omitted when off. */
+  requireCalculator?: true;
   /** WP1: "default" | "full" carry a headline overall; "custom" is a partial run. Absent on old runs. */
   profile?: "default" | "full" | "fidelity" | "custom";
   host?: string;
@@ -2656,6 +2658,8 @@ export interface QualityItemResult {
   calculationCount?: number;
   /** Per-item calculator diagnostics for assisted MMLU-Pro retries, omitted on ordinary and prior rows. */
   calcDiagnostics?: QualityCalcDiagnostics;
+  /** Required-calculator protocol was not followed (no valid visible CALC or premature answer); ok is false. */
+  calculatorRequiredUnmet?: boolean;
   /** Bounded prior notes carried into the answer reserve during an assisted retry. */
   carriedDraft?: boolean;
   promptTokens: number;
@@ -2920,6 +2924,7 @@ export interface StartQualityBenchRequest {
   retryOf?: string;
   retryItemIds?: string[];
   assistedRetry?: true;
+  requireCalculator?: true;
   modelId?: string | null;
   host?: string;
   tls?: boolean;

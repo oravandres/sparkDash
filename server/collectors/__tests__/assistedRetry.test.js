@@ -9,9 +9,11 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { QualityBenchManager, isResumable, normalizeQualityOptions } from "../QualityBench.js";
+import { QualityBenchManager, isResumable, normalizeQualityOptions, runQualityItem } from "../QualityBench.js";
 import { generateSuite, SCORING_VERSION, SUITE_VERSION } from "../qualitySuite.js";
 import {
+  CALC_REQUIRED_DIRECTIVE,
+  buildAssistedCalcReservePrompt,
   buildAssistedFirstPrompt,
   buildCalcDiagnostics,
   evaluateCalcExpression,
@@ -319,7 +321,7 @@ test("assistedRetry diagnostics: malformed/invalid, invalid+final, reasoning-onl
 });
 
 test("remote runner normalizes assistedRetry, enforces mmlupro-only, and isolates fleet/last", async (t) => {
-  const mmlu0 = generateSuite({ categories: ["mmlupro"] })[0];
+  const [mmlu0, mmlu1] = generateSuite({ categories: ["mmlupro"] }).slice(0, 2);
   let client = null, runner = null, srv = null, dir = null;
   t.after(async () => {
     try { client?.stop(); } catch { /* ignore */ }
@@ -329,8 +331,10 @@ test("remote runner normalizes assistedRetry, enforces mmlupro-only, and isolate
   });
   srv = await mockLlm((req, res, body) => {
     const thinking = Boolean(body.chat_template_kwargs?.enable_thinking);
+    const isSecond = body.messages[0].content.includes(stemOf(mmlu1.prompt));
+    const content = isSecond ? `Answer: ${mmlu1.expected}` : thinking ? "CALC: 6*7" : `Answer: ${mmlu0.expected}`;
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: thinking ? "CALC: 6*7" : `Answer: ${mmlu0.expected}` }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+    res.end(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
   });
   const tmpBase = path.join(os.tmpdir(), "ar-XXXXXX", "s", "r.sock").length > 96 ? "/tmp" : os.tmpdir();
   dir = fs.mkdtempSync(path.join(tmpBase, "ar-"));
@@ -367,4 +371,119 @@ test("remote runner normalizes assistedRetry, enforces mmlupro-only, and isolate
   assert.equal(list.json.last.benchId, "src-1");
   assert.equal(client.getQualityFleetSummaries().some((j) => j.benchId === done.benchId), false);
   assert.equal((await client.getQualityFleetSummariesLive()).some((j) => j.benchId === done.benchId), false);
+  const reqOk = await client.qualityStart({ port: 18000, retryOf: "src-1", retryItemIds: [mmlu0.id, mmlu1.id], boundedThinking: true, assistedRetry: true, requireCalculator: true, backend: "ds41-fast", contextLength: 1048576, modelId: DS41_PRIMARY, concurrency: 1 });
+  assert.equal(reqOk.status, 202, JSON.stringify(reqOk.json));
+  let reqDone = null;
+  for (let i = 0; i < 200; i++) {
+    const r = await client.qualityGet(reqOk.json.benchId);
+    reqDone = r.json;
+    if (reqDone?.status !== "running") break;
+    await new Promise((x) => setTimeout(x, 20));
+  }
+  assert.deepEqual([reqDone.status, reqDone.config.requireCalculator, reqDone.results.overallPct], ["completed", true, null]);
+  assert.deepEqual([reqDone.results.items[0].ok, reqDone.results.items[0].calculationCount, reqDone.results.items[0].calculatorRequiredUnmet], [true, 1, undefined]);
+  assert.deepEqual([reqDone.results.items[1].ok, reqDone.results.items[1].calculatorRequiredUnmet, reqDone.results.items[1].calcDiagnostics], [false, true, { outcome: "none", seen: 0, rejected: 0 }]);
+  const savedHist = JSON.parse(fs.readFileSync(path.join(dataDir, "quality-bench-history.json"), "utf8")).sparky.find((j) => j.benchId === reqDone.benchId);
+  assert.deepEqual([savedHist.config.requireCalculator, savedHist.results.items[1].calculatorRequiredUnmet], [true, true]);
+});
+
+test("requireCalculator: Experiment B prompt, validation/persistence/resume isolation, and strict protocol execution", async (t) => {
+  const mmlu = generateSuite({ boundedThinking: true, backend: "ds41-fast", contextLength: 1048576, categories: ["mmlupro"] }).slice(0, 2);
+  const item = mmlu[0];
+  const wrong = item.expected === "A" ? "B" : "A";
+  const optPrompt = buildAssistedFirstPrompt(item.prompt);
+  const reqPrompt = buildAssistedFirstPrompt(item.prompt, { requireCalculator: true });
+  assert.equal(buildAssistedFirstPrompt(item.prompt, { requireCalculator: false }), optPrompt);
+  assert.equal(reqPrompt, `${optPrompt}\n\n${CALC_REQUIRED_DIRECTIVE}`);
+  assert.match(CALC_REQUIRED_DIRECTIVE, /^REQUIRED FIRST-TURN PROTOCOL FOR THIS PROBLEM/);
+  assert.equal(buildAssistedCalcReservePrompt(item.prompt, [evaluateCalcExpression("2+2")], "").includes(CALC_REQUIRED_DIRECTIVE), false);
+
+  assert.equal("requireCalculator" in normalizeQualityOptions({ retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: true, requireCalculator: false }), false);
+  const valid = normalizeQualityOptions({ retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: true, requireCalculator: true });
+  assert.deepEqual([valid.assistedRetry, valid.requireCalculator], [true, true]);
+  assert.deepEqual(normalizeQualityOptions(valid), valid);
+  for (const bad of [
+    { categories: ["mmlupro"], requireCalculator: true },
+    { retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, requireCalculator: true },
+    { retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: false, requireCalculator: true },
+    { retryOf: "src-1", retryItemIds: [item.id], boundedThinking: false, assistedRetry: true, requireCalculator: true },
+    { retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: true, requireCalculator: "true" },
+  ]) assert.throws(() => normalizeQualityOptions(bad), (e) => e.status === 400);
+
+  const src = makeSource();
+  const prevReq = { ...src, benchId: "src-req", config: { ...src.config, categories: ["mmlupro"], retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: true, requireCalculator: true, profile: "custom" } };
+  const { dir, mgr } = tmpMgr({ s1: [prevReq, src] });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const baseStart = { sparkId: "s1", lanIp: "127.0.0.1", port: 18000, modelId: DS41_PRIMARY, contextLength: 1048576, backend: "ds41-fast", retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: true, requireCalculator: true };
+  for (const ov of [{ retryItemIds: ["tok-fixed-11"] }, { backend: "vllm" }, { contextLength: 32768 }]) {
+    assert.throws(() => mgr.start({ ...baseStart, ...ov }), (e) => e.status === 400);
+  }
+  assert.equal(mgr.getLast("s1", 18000).benchId, "src-1");
+  assert.equal(mgr.getFleetSummaries().some((j) => j.benchId === "src-req"), false);
+  assert.deepEqual(mgr.setReference("s1", "src-req"), { ok: false, reason: "retry" });
+  assert.equal(isResumable({ status: "failed", config: { suiteVersion: SUITE_VERSION, scoringVersion: SCORING_VERSION, retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, categories: ["mmlupro"], requireCalculator: true }, progress: { done: 1, total: 2 }, results: { items: [{}] } }), false);
+  assert.equal(isResumable({ status: "failed", config: { suiteVersion: SUITE_VERSION, scoringVersion: SCORING_VERSION, retryOf: "src-1", retryItemIds: [item.id], boundedThinking: true, assistedRetry: true, categories: ["mmlupro"], requireCalculator: true }, progress: { done: 1, total: 2 }, results: { items: [{}] } }), true);
+
+  const runWith = async (replies, opts = {}) => {
+    const seen = [];
+    const row = await runQualityItem({
+      baseUrl: "http://127.0.0.1:18000", modelId: DS41_PRIMARY, item, assistedRetry: true, requireCalculator: true, ...opts,
+      streamRequest: async (_url, body) => {
+        seen.push(body);
+        const r = replies[seen.length - 1];
+        return { answer: "", reasoning: "", finishReason: "stop", streamDone: true, completionTokens: 10, prefillTokens: 20, usage: { promptTokens: 20, completionTokens: 10, reasoningTokens: r.reasoning ? 5 : 0 }, error: null, ...r };
+      },
+    });
+    return { row, seen };
+  };
+
+  // Happy path with 4-expression cap: leg 1 uses Experiment B prompt, leg 2 uses canonical base prompt + 4096 reserve
+  const okRun = await runWith([
+    { answer: "CALC: 1+1\nCALC: 2+2\nCALC: 3+3\nCALC: 4+4\nCALC: 5+5" },
+    { answer: `Answer: ${item.expected}` },
+  ]);
+  assert.deepEqual([okRun.seen.length, okRun.seen[0].max_tokens, okRun.seen[1].max_tokens, okRun.row.ok, okRun.row.calculationCount, okRun.row.calculatorRequiredUnmet], [2, 28672, 4096, true, 4, undefined]);
+  assert.equal(okRun.seen[0].messages[0].content, reqPrompt);
+  assert.equal(okRun.seen[1].messages[0].content.includes(CALC_REQUIRED_DIRECTIVE), false);
+  assert.equal(okRun.seen[1].messages[0].content.includes("5+5"), false);
+  assert.deepEqual(okRun.row.calcDiagnostics, { outcome: "executed", seen: 5, rejected: 1 });
+
+  // Protocol noncompliance: premature answer (with/without CALC), reasoning-only, malformed/invalid -> unmet:true, ok:false, 1 leg only
+  for (const [reply, diag] of [
+    [{ answer: `Answer: ${item.expected}` }, { outcome: "none", seen: 0, rejected: 0 }],
+    [{ answer: `CALC: 2+2\nAnswer: ${item.expected}` }, { outcome: "final", seen: 1, rejected: 0 }],
+    [{ reasoning: "secret\nCALC: 2+2", answer: `<think>CALC: 3*3</think>\nAnswer: ${item.expected}` }, { outcome: "none", seen: 0, rejected: 0, reasoningSeen: 2 }],
+    [{ answer: "1. CALC: 2+2\nCALC: 1/0" }, { outcome: "invalid", seen: 2, rejected: 2 }],
+  ]) {
+    const r = await runWith([reply]);
+    assert.deepEqual([r.seen.length, r.row.ok, r.row.calculatorRequiredUnmet, r.row.error, r.row.calculationCount, r.row.reasoning], [1, false, true, null, undefined, undefined]);
+    assert.deepEqual(r.row.calcDiagnostics, diag);
+    assert.equal(JSON.stringify(r.row).includes("secret"), false);
+  }
+
+  // Cutoff (length) without valid CALC or after premature answer: no ordinary fallback, never passes, separate from calculatorRequiredUnmet
+  const cutoff = await runWith([{ reasoning: "long thought", answer: "", finishReason: "length" }]);
+  assert.deepEqual([cutoff.seen.length, cutoff.row.ok, cutoff.row.finishReason, cutoff.row.answerFallback, cutoff.row.calculatorRequiredUnmet], [1, false, "length", undefined, undefined]);
+  assert.deepEqual(cutoff.row.calcDiagnostics, { outcome: "none", seen: 0, rejected: 0, reasoningSeen: 0 });
+  const prematureCutoff = await runWith([{ answer: `Answer: ${item.expected}`, finishReason: "length" }]);
+  assert.deepEqual([prematureCutoff.seen.length, prematureCutoff.row.ok, prematureCutoff.row.finishReason, prematureCutoff.row.calculatorRequiredUnmet], [1, false, "length", undefined]);
+
+  // Real errors (leg 1 HTTP / missing finishReason, leg 2 HTTP / truncation) stay errors/truncation, never calculatorRequiredUnmet
+  const err1 = await runWith([{ error: "HTTP 500: upstream", finishReason: null }]);
+  assert.deepEqual([err1.seen.length, Boolean(err1.row.error), err1.row.calculatorRequiredUnmet, err1.row.calcDiagnostics.outcome], [1, true, undefined, "blocked"]);
+  const noFin1 = await runWith([{ answer: `Answer: ${item.expected}`, finishReason: null, streamDone: true }]);
+  assert.deepEqual([noFin1.seen.length, noFin1.row.ok, Boolean(noFin1.row.error), noFin1.row.calculatorRequiredUnmet], [1, false, true, undefined]);
+  const err2 = await runWith([{ answer: "CALC: 2+2" }, { error: "HTTP 502: bad gateway", finishReason: null }]);
+  assert.deepEqual([err2.seen.length, Boolean(err2.row.error), err2.row.calculationCount, err2.row.calculatorRequiredUnmet], [2, true, 1, undefined]);
+  const trunc2 = await runWith([{ answer: "CALC: 2+2" }, { answer: "", finishReason: "length" }]);
+  assert.deepEqual([trunc2.seen.length, trunc2.row.ok, trunc2.row.finishReason, trunc2.row.calculationCount, trunc2.row.calculatorRequiredUnmet], [2, false, "length", 1, undefined]);
+  const wrong2 = await runWith([{ answer: "CALC: 2+2" }, { answer: `Answer: ${wrong}` }]);
+  assert.deepEqual([wrong2.seen.length, wrong2.row.ok, wrong2.row.calculationCount, wrong2.row.calculatorRequiredUnmet], [2, false, 1, undefined]);
+
+  // Controls: optional assisted mode preserves direct answer & cutoff fallback; normal mode unchanged
+  const optDirect = await runWith([{ answer: `Answer: ${item.expected}` }], { requireCalculator: false });
+  assert.deepEqual([optDirect.seen.length, optDirect.row.ok, optDirect.row.calculatorRequiredUnmet], [1, true, undefined]);
+  assert.equal(optDirect.seen[0].messages[0].content, optPrompt);
+  const optCutoff = await runWith([{ reasoning: "draft", answer: "", finishReason: "length" }, { answer: `Answer: ${item.expected}` }], { requireCalculator: false });
+  assert.deepEqual([optCutoff.seen.length, optCutoff.row.ok, optCutoff.row.answerFallback, optCutoff.row.calculatorRequiredUnmet], [2, true, true, undefined]);
 });

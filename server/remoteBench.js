@@ -74,7 +74,7 @@ function pickLastByPort(history, port, preferStandard = false) {
     );
   };
   if (preferStandard) {
-    const standard = history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry);
+    const standard = history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator);
     return pick(standard) || pick(history) || standard[0] || history[0] || null;
   }
   return pick(history) || history[0] || null;
@@ -125,6 +125,7 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
   let lastSyncAt = null;
   let lastError = null;
   let displayPort = null;
+  let runnerCapabilities = null;
   let seededEvents = false;
   let started = false;
   let timer = null;
@@ -172,6 +173,7 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
   function markDisconnected(reason) {
     connected = false;
     verified = false;
+    runnerCapabilities = null;
     lastError = reason || "runner unavailable";
     mirror.liveDecodeTps = {};
     reschedule();
@@ -187,6 +189,7 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
     if (payload.version !== RUNNER_PROTOCOL_VERSION) return `protocol version mismatch (expected ${RUNNER_PROTOCOL_VERSION}, got ${payload.version})`;
     if (payload.runnerId !== sparkId) return `runner id mismatch (expected ${sparkId}, got ${payload.runnerId})`;
     if (Number.isInteger(payload.displayPort)) displayPort = payload.displayPort;
+    runnerCapabilities = payload.capabilities && typeof payload.capabilities === "object" ? { ...payload.capabilities } : {};
     verified = true;
     return null;
   }
@@ -218,8 +221,8 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
     else if (!active && (uncertainActive || hasActiveMirror())) { uncertainActive = false; void sync(); }
   }
 
-  async function ensureVerified() {
-    if (verified && connected) return { ok: true };
+  async function ensureVerified({ force = false } = {}) {
+    if (!force && verified && connected) return { ok: true };
     const reqEpoch = mutationEpoch;
     const r = await send("GET", "/v1/health", null, { timeoutMs: DEFAULT_TIMEOUT_MS });
     if (!r.transportOk || r.status !== 200) {
@@ -273,6 +276,12 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       }
     })();
     return syncInFlight;
+  }
+
+  async function requireCapability(cap, statusCode, message) {
+    const v = await ensureVerified({ force: true });
+    if (!v.ok) return unavailableResult(sparkId, v.error);
+    return runnerCapabilities?.[cap] === true ? null : { status: statusCode, json: { error: message } };
   }
 
   async function callRpc(method, reqPath, body = null, { timeoutMs = DEFAULT_TIMEOUT_MS, requireVerify = false } = {}) {
@@ -430,11 +439,11 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       return Number.isFinite(v) ? Math.max(0, v) : 0;
     },
     getLastDecode: (id, port = null) => (id === sparkId ? pickLastByPort(mirror.decode.history, port, false) : null),
-    getQualityFleetSummaries: () => mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry).map((j) => ({ ...j, sparkId })),
+    getQualityFleetSummaries: () => mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator).map((j) => ({ ...j, sparkId })),
     async getQualityFleetSummariesLive() {
       const r = await callRpc("GET", "/v1/quality/fleet");
       if (r.transportOk && r.status === 200 && Array.isArray(r.json?.runs)) return r.json.runs.map((j) => ({ ...j, sparkId }));
-      return mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry).map((j) => ({ ...j, sparkId }));
+      return mirror.quality.history.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator).map((j) => ({ ...j, sparkId }));
     },
     async checkUnitIdle() {
       const reqEpoch = mutationEpoch;
@@ -491,7 +500,13 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       }
       return { status: r.status, json: r.json };
     },
-    qualityStart: (body) => runStartRpc("quality", "/v1/quality", body),
+    async qualityStart(body) {
+      if (body?.requireCalculator) {
+        const blocked = await requireCapability("requireCalculator", 400, `Remote benchmark runner for ${sparkId} does not support requireCalculator; update the runner first`);
+        if (blocked) return blocked;
+      }
+      return runStartRpc("quality", "/v1/quality", body);
+    },
     async qualityClear(port) {
       mutationEpoch += 1;
       const r = await callRpc("DELETE", `/v1/quality${buildQuery({ port })}`, null, { requireVerify: true });
@@ -532,8 +547,14 @@ export function createRemoteBenchClient({ socketPath, sparkId, onEvent = null, t
       if (r.transportOk && r.status === 200 && r.json) setMirrorActive("quality", r.json);
       return { status: r.status, json: r.json };
     },
-    qualityResume: (benchId, body = {}) =>
-      runStartRpc("quality", `/v1/quality/${encodeURIComponent(benchId)}/resume`, body, { accept200: true }),
+    async qualityResume(benchId, body = {}) {
+      const saved = mirror.quality.active?.benchId === benchId ? null : (jobCache.get(benchId) || mirror.quality.history.find((j) => j.benchId === benchId));
+      if (saved && saved.status !== "running" && saved.config?.requireCalculator) {
+        const blocked = await requireCapability("requireCalculator", 409, `Remote benchmark runner for ${sparkId} does not support requireCalculator; update the runner before resuming`);
+        if (blocked) return blocked;
+      }
+      return runStartRpc("quality", `/v1/quality/${encodeURIComponent(benchId)}/resume`, body, { accept200: true });
+    },
     async qualityFidelityCompare(benchId, withId) {
       const r = await callRpc("GET", `/v1/quality/${encodeURIComponent(benchId)}/fidelity-compare${buildQuery({ with: withId })}`, null, { timeoutMs: FIDELITY_TIMEOUT_MS });
       return { status: r.status, json: r.json };

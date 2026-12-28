@@ -8,7 +8,7 @@ import { flush, render } from "../../testing/render";
 import { qualityHistoryRow } from "../bench/sparkdash/historyRows";
 import { QualityBenchDialog } from "./QualityBenchDialog";
 import { MMLU_PRO_CLEAN_FLAGS, MMLU_PRO_SUITE_V2_IDS, evaluateMmluProClean } from "./mmluProClean";
-import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, localMmluProReview, normalizeCalcDiagnostics, summarizeRetryComparison } from "./qualityRetry";
+import { LOCAL_MMLU_PRO_REVIEWS, buildRetryRequest, canAssistRetrySelection, isAssistedRetryJob, isRequiredCalcRetryJob, localMmluProReview, normalizeCalcDiagnostics, summarizeRetryComparison } from "./qualityRetry";
 
 vi.mock("../../api/client", () => ({
   cancelQualityBench: vi.fn(), pauseQualityBench: vi.fn(), resumeQualityBench: vi.fn(), clearQualityBenchHistory: vi.fn(),
@@ -196,6 +196,97 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
     try {
       await act(() => setLocale("zh-CN"));
       for (const s of ["2 次计算（1 条被拒）", "未运行计算器（2 条 CALC 行被拒）", "跳过计算器，已采用最终答案（3 条 CALC 行，1 条被拒）", "未请求计算器", "推理中含 2 处 CALC 标记（未执行）", "计算器未启用，首次回复不可用"]) expect(panel.textContent).toContain(s);
+    } finally { await act(() => setLocale("en")); }
+    await act(async () => root.unmount());
+  });
+
+  it("gates opt-in requireCalculator to eligible assisted MMLU-Pro retries, clears on exit/ineligibility, and prevents leaks", async () => {
+    const parent = suiteV2ParentJob();
+    for (const args of [[["mmlupro-06348"], true, false, true], [["mmlupro-06348"], false, true, true], [["mmlupro-06348", "tok-rev-01"], true, true, true], [["mmlupro-06348"], true, true, false]] as const) {
+      expect(buildRetryRequest(parent, args[0], args[1], 18000, "DS41", "", args[2], args[3])).not.toHaveProperty("requireCalculator");
+    }
+    expect(buildRetryRequest(parent, ["mmlupro-06348"], true, 18000, "DS41", "", true, true)).toMatchObject({ assistedRetry: true, requireCalculator: true });
+
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(startQualityBench).mockResolvedValue({ ...assistedRetryJob(parent), status: "running" });
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush();
+    await act(async () => btn(container, "Retry failed items").click());
+    const panel = container.querySelector(".q-retry") as HTMLElement;
+    const assistToggle = () => panel.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement;
+    const reqToggle = () => panel.querySelector('input[data-testid="require-calculator-toggle"]') as HTMLInputElement | null;
+    const tokBox = () => panel.querySelector('input[aria-label="Select tok-rev-01"]') as HTMLInputElement;
+    const policyRadio = (i: number) => panel.querySelectorAll('.q-retry__policy input[type="radio"]')[i] as HTMLInputElement;
+    expect(reqToggle()).toBeNull();
+    await act(async () => tokBox().click());
+    expect(reqToggle()).toBeNull();
+    await act(async () => assistToggle().click());
+    const hintId = reqToggle()!.getAttribute("aria-describedby");
+    expect([reqToggle()!.checked, Boolean(hintId && panel.querySelector(`[id="${hintId}"]`)?.textContent?.includes("request a calculation before answering"))]).toEqual([false, true]);
+    await act(async () => reqToggle()!.click());
+    expect([reqToggle()!.checked, Boolean(btn(panel, "Run calculator-required retry (1)"))]).toEqual([true, true]);
+    await act(async () => assistToggle().click());
+    expect(reqToggle()).toBeNull();
+    await act(async () => assistToggle().click());
+    expect(reqToggle()!.checked).toBe(false);
+    await act(async () => reqToggle()!.click());
+    await act(async () => tokBox().click());
+    expect([assistToggle().checked, assistToggle().disabled, reqToggle()]).toEqual([false, true, null]);
+    await act(async () => tokBox().click());
+    await act(async () => assistToggle().click());
+    expect(reqToggle()!.checked).toBe(false);
+    await act(async () => reqToggle()!.click());
+    await act(async () => policyRadio(1).click());
+    expect([assistToggle().checked, reqToggle()]).toEqual([false, null]);
+    await act(async () => policyRadio(0).click());
+    await act(async () => assistToggle().click());
+    expect(reqToggle()!.checked).toBe(false);
+    await act(async () => reqToggle()!.click());
+    await act(async () => btn(panel, "Run calculator-required retry (1)").click());
+    expect(startQualityBench).toHaveBeenCalledWith("s1", { port: 18000, categories: ["mmlupro"], retryOf: "b-v2-parent", retryItemIds: ["mmlupro-12026"], boundedThinking: true, assistedRetry: true, requireCalculator: true, concurrency: 4, label: "", modelId: "DS41" });
+    await act(async () => root.unmount());
+  });
+
+  it("distinguishes required vs optional mode in history/results/comparison, labels unmet protocol separately from outages/cutoffs, and supports zh-CN", async () => {
+    const parent = suiteV2ParentJob(), optAssisted = assistedRetryJob(parent);
+    const [idPass, idWrong, idUnmetFinal, idUnmetInvalid, idErr, idCutoff] = [...LOCAL_FIVE, "mmlupro-12026"];
+    const items: QualityItemResult[] = [
+      makeRow(idPass, "mmlupro", { ok: true, calculationCount: 2, calcDiagnostics: { outcome: "executed", seen: 2, rejected: 0 }, detail: "parsed A" }),
+      makeRow(idWrong, "mmlupro", { ok: false, calculationCount: 1, calcDiagnostics: { outcome: "executed", seen: 1, rejected: 0 }, detail: "parsed D" }),
+      makeRow(idUnmetFinal, "mmlupro", { ok: false, calculatorRequiredUnmet: true, calcDiagnostics: { outcome: "final", seen: 1, rejected: 0 }, detail: "parsed B" }),
+      makeRow(idUnmetInvalid, "mmlupro", { ok: false, calculatorRequiredUnmet: true, calcDiagnostics: { outcome: "invalid", seen: 2, rejected: 2 }, detail: "no 'Answer:' line" }),
+      makeRow(idErr, "mmlupro", { ok: false, finishReason: null, error: "Timed out after 60s", excerpt: "", detail: null }),
+      makeRow(idCutoff, "mmlupro", { ok: false, finishReason: "length", reply: "", excerpt: "(no answer — reasoning only)", calcDiagnostics: { outcome: "blocked", seen: 0, rejected: 0 }, detail: "no 'Answer:' line" }),
+    ];
+    const reqJob: QualityBenchJob = {
+      ...optAssisted, benchId: "b-assisted-req", config: { ...optAssisted.config, retryItemIds: items.map((r) => r.id), requireCalculator: true },
+      results: { overallPct: null, skippedLongSizes: [], itemCount: items.length, categories: { mmlupro: { passed: 1, total: items.length, scored: 4, pct: 25, errors: 1, truncated: 1, meanCompletionTokens: 80, hitMaxTokens: 1 } }, items },
+    };
+    expect([isRequiredCalcRetryJob(optAssisted), isRequiredCalcRetryJob(reqJob), isRequiredCalcRetryJob({ ...reqJob, config: { ...reqJob.config, assistedRetry: undefined } })]).toEqual([false, true, false]);
+    expect(qualityHistoryRow(optAssisted).detail).toContain("optional calculator");
+    expect(qualityHistoryRow(reqJob)).toMatchObject({ label: "Assisted diagnostic · require calculator", headline: "1/6", comparable: false });
+    expect(qualityHistoryRow(reqJob).detail).toContain("require calculator");
+    expect(summarizeRetryComparison(reqJob, parent)).toMatchObject({ recovered: 1, stillMissed: 3, cutoffs: 1, errors: 1, calculatorUnmet: 2 });
+
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: reqJob, history: [reqJob, optAssisted, parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+    await flush(); await flush();
+    const panel = container.querySelector(".q-retry") as HTMLElement;
+    const rowText = (id: string) => [...panel.querySelectorAll(".q-retry__list tbody tr")].find((tr) => tr.querySelector("td")?.textContent === id)?.textContent ?? "";
+    expect([panel.textContent?.includes("Calculator required"), panel.textContent?.includes("Skipped calculator2"), container.textContent?.includes("optional calculator")]).toEqual([true, true, true]);
+    expect([rowText(idPass).includes("PassRecovered"), rowText(idWrong).includes("WrongStill missed") && !rowText(idWrong).includes("Skipped calculator")]).toEqual([true, true]);
+    expect(rowText(idUnmetFinal)).toContain("Skipped calculatorStill missed");
+    expect(rowText(idUnmetFinal)).toContain("Calculation required · answered early, calculator not run (1 CALC line)");
+    expect(rowText(idUnmetFinal)).not.toContain("final answer kept");
+    expect(rowText(idUnmetInvalid)).toContain("Calculation required · calculator not run (2 CALC lines rejected)");
+    expect([rowText(idErr).includes("ErrorError") && !rowText(idErr).includes("Skipped calculator"), rowText(idCutoff).includes("Answerless cutoffCutoff") && !rowText(idCutoff).includes("Skipped calculator")]).toEqual([true, true]);
+    const itemTr = [...container.querySelectorAll("details table tbody tr")].find((tr) => tr.querySelector("td")?.textContent === idUnmetFinal);
+    expect([itemTr?.querySelectorAll("td")[1]?.textContent, itemTr?.querySelectorAll("td")[1]?.getAttribute("title"), itemTr?.textContent?.includes("Calculation required"), itemTr?.textContent?.includes("answered early, calculator not run (1 CALC line)"), itemTr?.textContent?.includes("final answer kept")]).toEqual(["✗", "Calculation required before answering. Counted as a miss.", true, true, false]);
+    try {
+      await act(() => setLocale("zh-CN"));
+      for (const s of ["必用计算器", "未用计算器", "要求计算", "提前作答，未运行计算器（1 条 CALC 行）", "可选计算器"]) expect(container.textContent).toContain(s);
+      expect(container.textContent).not.toContain("已采用最终答案");
     } finally { await act(() => setLocale("en")); }
     await act(async () => root.unmount());
   });

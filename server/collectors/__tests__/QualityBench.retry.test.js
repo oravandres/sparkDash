@@ -158,7 +158,7 @@ test("safe retry resume preserves exact ID filter and live /v1/models mismatch a
   try {
     const mgr = tmpMgr({ s1: [makeSource({ port: srv.port }), makeSource({ benchId: "src-swap", port: swapped.port })] });
     const job = mgr.start({ sparkId: "s1", lanIp: "127.0.0.1", port: srv.port, modelId: DS41_PRIMARY, contextLength: 1048576, backend: "ds41-fast", retryOf: "src-1", retryItemIds: tokIds, concurrency: 1 });
-    await until(() => mgr.getJob(job.benchId).progress.done >= 2);
+    await until(() => mgr.getJob(job.benchId).progress.done >= 2 && waiting.length === 1);
     mgr.interruptAll("Interrupted");
     const rec = mgr.getJob(job.benchId);
     assert.equal(rec.resumable, true);
