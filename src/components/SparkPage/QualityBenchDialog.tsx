@@ -78,7 +78,7 @@ import {
 import { compareDivergence } from "../../shared/qualityDivergence.js";
 import { plainVerdict, type AreaVerdict } from "./qualityVerdict";
 import { QUALITY_CATEGORY_INFO } from "./qualityCategoryInfo";
-import { AssistedRetryBadges, QualityRetryComparison, QualityRetryReview, useCalcDiagnosticFormatter, useLocalMmluProReviewLabels } from "./QualityRetryPanel";
+import { AssistedRetryBadges, QualityRetryComparison, QualityRetryReview, RetryQueueBanner, useCalcDiagnosticFormatter, useLocalMmluProReviewLabels } from "./QualityRetryPanel";
 import { MmluProCleanDetails, useMmluProCleanLabels } from "./MmluProCleanDetails";
 import {
   MMLU_PRO_CLEAN_VERSION,
@@ -87,6 +87,10 @@ import {
   supportsMmluProCleanHints,
 } from "./mmluProClean";
 import { buildRetryRequest, canBoundRetryTarget, isAssistedRetryJob, isRequiredCalcRetryJob, isRetryJob, isVerifyReasoningRetryJob, localMmluProReview, retryableRows } from "./qualityRetry";
+import {
+  buildRecommendedSteps, createRetryQueue, haltRetryQueue, matchesQueueStepJob, validateRecommendedSteps,
+  type RecommendedRetryGroupSelection, type RetryQueueState,
+} from "./retryRecommendations";
 import { HistoryTable, PageCard, PageEmpty, PageLayout } from "../bench/sparkdash/pageParts";
 import { qualityHistoryRow, qualityThinkingProfile, type QualityThinkingProfile } from "../bench/sparkdash/historyRows";
 import { formatContextSize } from "../../shared/prefillBench.js";
@@ -1575,11 +1579,23 @@ export function QualityBenchDialog({
   }, [infoFor]);
   const [starting, setStarting] = useState(false);
   const [loadingLast, setLoadingLast] = useState(false);
+  const [retryQueue, setRetryQueue] = useState<RetryQueueState | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollEpochRef = useRef(0), queueTokenRef = useRef(0), queueStartSeqRef = useRef(0), queueStartRef = useRef(0), mountedRef = useRef(true);
+  const queueRef = useRef<RetryQueueState | null>(null), queueParentRef = useRef<QualityBenchJob | null>(null);
+  const onPollJobRef = useRef<(benchId: string, polled: QualityBenchJob, pollQueueId: number | null) => void>(() => {});
+  const onPollErrorRef = useRef<(benchId: string, runnerDown: boolean, pollQueueId: number | null) => void>(() => {});
   const benchPort = remoteTarget?.port ?? llmPort;
   const targetKey = `${sparkId}:${benchPort}:${remoteTarget ? formatLlmBaseUrl(remoteTarget) : "local"}`;
-  const prevTargetKey = useRef(targetKey);
-  useEffect(() => { if (prevTargetKey.current !== targetKey) { prevTargetKey.current = targetKey; setThinkingChoice("auto"); } }, [targetKey]);
+  const liveCtxRef = useRef({ open, targetKey, sparkId, engine, contextLength, benchPort, remoteTarget });
+  liveCtxRef.current = { open, targetKey, sparkId, engine, contextLength, benchPort, remoteTarget };
+  const setQueueSync = useCallback((next: RetryQueueState | null) => { queueRef.current = next; if (mountedRef.current) setRetryQueue(next); }, []);
+  const haltQueue = useCallback((status: "stopped" | "failed", message: string, markCurrentFailed = false) => {
+    const q = queueRef.current;
+    if (!q || q.status !== "running") return;
+    queueTokenRef.current += 1;
+    setQueueSync(haltRetryQueue(q, status, message, markCurrentFailed));
+  }, [setQueueSync]);
   // The port picks the endpoint for a new run; which saved runs are listed (and offered
   // for comparison) is a separate choice, "all" by default so other endpoints stay reachable.
   const [historyScope, setHistoryScope] = useState<number | "all">("all");
@@ -1588,11 +1604,15 @@ export function QualityBenchDialog({
   scopeRef.current = historyScope;
 
   const stopPoll = useCallback(() => {
+    pollEpochRef.current += 1;
     if (pollRef.current != null) {
       clearInterval(pollRef.current);
       pollRef.current = null;
     }
   }, []);
+  const prevTargetKey = useRef(targetKey);
+  useEffect(() => { if (prevTargetKey.current !== targetKey) { prevTargetKey.current = targetKey; setThinkingChoice("auto"); stopPoll(); queueTokenRef.current += 1; queueStartRef.current = 0; setStarting(false); queueParentRef.current = null; setQueueSync(null); } }, [targetKey, setQueueSync, stopPoll]);
+  useEffect(() => { if (!open) { stopPoll(); queueStartRef.current = 0; setStarting(false); haltQueue("stopped", t("quality.retry.queueStoppedClosed")); } }, [open, haltQueue, stopPoll, t]);
 
   const isRunning = job?.status === "running";
   const activeFidelityOnly = isRunning ? qualityThinkingProfile(job) === "fidelity-only" : setupFidelityOnly;
@@ -1647,11 +1667,14 @@ export function QualityBenchDialog({
   }, [historyScope, open, refreshHistory]);
 
   const startPolling = useCallback(
-    (benchId: string) => {
+    (benchId: string, queueId: number | null = null) => {
       stopPoll();
+      const epoch = pollEpochRef.current, pollTargetKey = liveCtxRef.current.targetKey;
       pollRef.current = setInterval(() => {
+        if (!liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) { stopPoll(); return; }
         void getQualityBench(sparkId, benchId)
           .then((j) => {
+            if (pollEpochRef.current !== epoch || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) return;
             setJob(j);
             if (pollErrorRef.current) {
               pollErrorRef.current = false;
@@ -1664,14 +1687,19 @@ export function QualityBenchDialog({
             } else if (needsRefresh) {
               refreshHistory();
             }
+            onPollJobRef.current(benchId, j, queueId);
           })
           .catch((err: Error) => {
-            if (isRunnerUnavailableError(err)) {
+            if (pollEpochRef.current !== epoch || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) return;
+            const runnerDown = isRunnerUnavailableError(err);
+            onPollErrorRef.current(benchId, runnerDown, queueId);
+            if (runnerDown) {
               setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
               return;
             }
             void listQualityBench(sparkId, benchPort, scopeRef.current)
               .then((data) => {
+                if (pollEpochRef.current !== epoch || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) return;
                 applyHistory(data.history);
                 setRunner(data.runner ?? null);
                 if (data.runner && !data.runner.connected) return;
@@ -1697,6 +1725,7 @@ export function QualityBenchDialog({
                 stopPoll();
               })
               .catch(() => {
+                if (pollEpochRef.current !== epoch || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) return;
                 pollErrorRef.current = true;
                 setError(err.message);
                 stopPoll();
@@ -1756,10 +1785,14 @@ export function QualityBenchDialog({
       });
     return () => {
       cancelled = true;
+      stopPoll();
     };
   }, [open, sparkId, benchPort, startPolling, stopPoll]);
 
-  useEffect(() => () => stopPoll(), [stopPoll]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; queueTokenRef.current += 1; stopPoll(); };
+  }, [stopPoll]);
   useEffect(() => { setRetryReviewJobId(null); }, [sparkId, benchPort, open, job?.benchId]);
   const currentIsRetry = isRetryJob(job);
   useEffect(() => {
@@ -1836,7 +1869,7 @@ export function QualityBenchDialog({
   useEffect(() => {
     if (!isPage) return;
     const t = setInterval(() => {
-      if (pollRef.current != null || startLockRef.current || document.hidden) return;
+      if (pollRef.current != null || startLockRef.current || queueStartRef.current !== 0 || queueRef.current?.status === "running" || document.hidden) return;
       void listQualityBench(sparkId, benchPort, scopeRef.current, "poll")
         .then((data) => {
           applyHistory(data.history);
@@ -1845,7 +1878,7 @@ export function QualityBenchDialog({
             pollErrorRef.current = false;
             setError(null);
           }
-          if (data.active?.status === "running" && pollRef.current == null && !startLockRef.current) {
+          if (data.active?.status === "running" && pollRef.current == null && !startLockRef.current && queueStartRef.current === 0 && queueRef.current?.status !== "running") {
             setJob(data.active);
             setCompareId("");
             startPolling(data.active.benchId);
@@ -1862,14 +1895,113 @@ export function QualityBenchDialog({
     return () => clearInterval(t);
   }, [isPage, sparkId, benchPort, startPolling]);
 
+  const queueRunning = retryQueue?.status === "running";
   const retryCandidates = useMemo(() => (job?.status === "completed" && !currentIsRetry ? retryableRows(job) : []), [job, currentIsRetry]);
   const canBoundRetry = useMemo(() => (job ? canBoundRetryTarget(job, engine, contextLength, benchPort, remoteTarget) : false), [job, engine, contextLength, benchPort, remoteTarget]);
-  const retryReviewOpen = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && retryReviewJobId === job.benchId);
-  const canRetryJob = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && !starting && retryCandidates.length > 0);
+  const retryReviewOpen = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && !queueRunning && retryReviewJobId === job.benchId);
+  const canRetryJob = Boolean(job && job.status === "completed" && !currentIsRetry && !isRunning && !starting && !queueRunning && retryCandidates.length > 0);
   const handleOpenRetryReview = () => { if (job && canRetryJob) { setError(null); setRetryReviewJobId(job.benchId); } };
 
+  const launchQueueStep = useCallback(async (queueId: number, index: number) => {
+    const q = queueRef.current, step = q?.steps[index], ctx = liveCtxRef.current;
+    if (!q || !step || q.id !== queueId || queueTokenRef.current !== queueId || q.status !== "running" || q.stopRequested) return;
+    if (!mountedRef.current || !ctx.open || ctx.targetKey !== q.targetKey || ctx.sparkId !== q.sparkId) { haltQueue("stopped", t("quality.retry.queueStoppedClosed")); return; }
+    if (runnerRef.current?.mode === "remote" && (!runnerRef.current.connected || runnerRef.current.stale)) { haltQueue("failed", t("quality.retry.queueStoppedRunner"), true); return; }
+    if (!queueParentRef.current || !canBoundRetryTarget(queueParentRef.current, ctx.engine, ctx.contextLength, ctx.benchPort, ctx.remoteTarget)) { haltQueue("failed", t("quality.retry.policyUnsupported"), true); return; }
+    if (startLockRef.current || queueStartRef.current !== 0) { haltQueue("failed", t("quality.retry.queueAmbiguous"), true); return; }
+    setQueueSync({ ...q, currentIndex: index, steps: q.steps.map((s, i) => (i === index ? { ...s, status: "starting" as const, error: null } : s)) });
+    const startToken = ++queueStartSeqRef.current;
+    queueStartRef.current = startToken; setStarting(true); setError(null);
+    let nextIndex: number | null = null;
+    try {
+      const started = await startQualityBench(q.sparkId, step.request);
+      if (!mountedRef.current) return;
+      const cur = queueRef.current, now = liveCtxRef.current;
+      if (!now.open || now.targetKey !== q.targetKey || now.sparkId !== q.sparkId || !cur || cur.id !== queueId || queueTokenRef.current !== queueId || cur.status !== "running") {
+        if (cur?.id === queueId && queueTokenRef.current === queueId && cur.status === "running") {
+          if (now.targetKey === q.targetKey && !now.open) haltQueue("stopped", t("quality.retry.queueStoppedClosed"));
+          else { queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null); }
+        }
+        return;
+      }
+      const dupId = !started?.benchId || started.benchId === q.parentBenchId || cur.steps.some((s, i) => i !== index && s.benchId === started.benchId);
+      if (dupId || !matchesQueueStepJob(started, q.sparkId, q.parentBenchId, step, false) || started.paused === true || started.error || (started.status !== "running" && started.status !== "completed")) {
+        if (!dupId && started?.benchId) { setJob(started); setCompareId(""); if (isPage) refreshHistory(); }
+        const msg = t("quality.retry.queueAmbiguous"); setError(msg); haltQueue("failed", msg, true);
+        if (!dupId && started?.status === "running" && started.benchId) startPolling(started.benchId);
+        return;
+      }
+      setJob(started); setCompareId("");
+      if (isPage) refreshHistory();
+      if (runnerRef.current?.mode === "remote" && (!runnerRef.current.connected || runnerRef.current.stale)) {
+        haltQueue("failed", t("quality.retry.queueStoppedRunner"), false);
+        if (started.status === "running") startPolling(started.benchId);
+        return;
+      }
+      if (started.status === "completed") {
+        const doneSteps = cur.steps.map((s, i) => (i === index ? { ...s, status: "completed" as const, benchId: started.benchId } : s));
+        if (cur.stopRequested) { queueTokenRef.current += 1; setQueueSync({ ...cur, status: "stopped", steps: doneSteps.map((s) => (s.status === "pending" ? { ...s, status: "stopped" as const } : s)) }); }
+        else if (index + 1 < doneSteps.length) { setQueueSync({ ...cur, currentIndex: index + 1, steps: doneSteps }); nextIndex = index + 1; }
+        else { queueTokenRef.current += 1; setQueueSync({ ...cur, status: "completed", steps: doneSteps }); }
+      } else {
+        setQueueSync({ ...cur, currentIndex: index, steps: cur.steps.map((s, i) => (i === index ? { ...s, status: "running" as const, benchId: started.benchId } : s)) });
+        startPolling(started.benchId, queueId);
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const cur = queueRef.current, now = liveCtxRef.current;
+      if (now.targetKey === q.targetKey && now.sparkId === q.sparkId && cur?.id === queueId && queueTokenRef.current === queueId && cur.status === "running") {
+        const msg = err instanceof Error ? err.message : String(err); setError(msg); haltQueue("failed", msg, true);
+      }
+    } finally { if (queueStartRef.current === startToken) { queueStartRef.current = 0; if (mountedRef.current) setStarting(false); } }
+    if (nextIndex !== null) void launchQueueStep(queueId, nextIndex);
+  }, [haltQueue, isPage, refreshHistory, setQueueSync, startPolling, t]);
+
+  onPollErrorRef.current = (benchId, runnerDown, pollQueueId) => {
+    const q = queueRef.current, step = q?.steps[q.currentIndex];
+    if (pollQueueId == null || !q || q.id !== pollQueueId || queueTokenRef.current !== q.id || q.status !== "running" || !step || step.status !== "running" || step.benchId !== benchId) return;
+    haltQueue("failed", runnerDown ? t("quality.retry.queueStoppedRunner") : t("quality.retry.queueStoppedPoll"), false);
+  };
+  onPollJobRef.current = (benchId, polled, pollQueueId) => {
+    const q = queueRef.current, step = q?.steps[q.currentIndex], now = liveCtxRef.current;
+    if (pollQueueId == null || !q || q.id !== pollQueueId || queueTokenRef.current !== q.id || q.status !== "running" || !step || step.status !== "running" || step.benchId !== benchId) return;
+    if (!mountedRef.current || !now.open || now.targetKey !== q.targetKey || now.sparkId !== q.sparkId) { haltQueue("stopped", t("quality.retry.queueStoppedClosed")); return; }
+    if (runnerRef.current?.mode === "remote" && (!runnerRef.current.connected || runnerRef.current.stale)) { haltQueue("failed", t("quality.retry.queueStoppedRunner"), false); return; }
+    if (polled.benchId === q.parentBenchId || q.steps.some((s, i) => i !== q.currentIndex && s.benchId === polled.benchId) || !matchesQueueStepJob(polled, q.sparkId, q.parentBenchId, step, true)) { haltQueue("failed", t("quality.retry.queueAmbiguous"), true); return; }
+    if (polled.paused === true) { haltQueue("stopped", t("quality.retry.queueStoppedPaused")); return; }
+    if (polled.status === "running") return;
+    if (polled.status === "cancelled") { haltQueue("stopped", t("quality.retry.queueStoppedCancelled")); return; }
+    if (polled.status !== "completed" || polled.error) { haltQueue("failed", polled.error || t("quality.retry.queueJobFailed", { status: polled.status }), true); return; }
+    const doneSteps = q.steps.map((s, i) => (i === q.currentIndex ? { ...s, status: "completed" as const } : s));
+    if (q.stopRequested) { queueTokenRef.current += 1; setQueueSync({ ...q, status: "stopped", steps: doneSteps.map((s) => (s.status === "pending" ? { ...s, status: "stopped" as const } : s)) }); return; }
+    const nextIdx = q.currentIndex + 1;
+    if (nextIdx >= doneSteps.length) { queueTokenRef.current += 1; setQueueSync({ ...q, status: "completed", steps: doneSteps }); return; }
+    setQueueSync({ ...q, currentIndex: nextIdx, steps: doneSteps }); void launchQueueStep(q.id, nextIdx);
+  };
+
+  const handleStopRemainingQueue = () => {
+    const q = queueRef.current;
+    if (!q || q.status !== "running") return;
+    const cur = q.steps[q.currentIndex], stillActive = cur?.status === "running" || cur?.status === "starting";
+    if (!stillActive) queueTokenRef.current += 1;
+    setQueueSync({ ...q, stopRequested: true, status: stillActive ? ("running" as const) : ("stopped" as const), message: t("quality.retry.queueStoppedUser"), steps: q.steps.map((s) => (s.status === "pending" ? { ...s, status: "stopped" as const } : s)) });
+  };
+
+  const handleStartRecommendedQueue = (groups: RecommendedRetryGroupSelection[], labelText: string) => {
+    if (!job || retryReviewJobId !== job.benchId || currentIsRetry || startLockRef.current || queueStartRef.current !== 0 || isRunning || queueRef.current?.status === "running") return;
+    if (!canBoundRetry) { setError(t("quality.retry.policyUnsupported")); return; }
+    if (runnerRef.current?.mode === "remote" && (!runnerRef.current.connected || runnerRef.current.stale)) { setError(t("quality.retry.queueStoppedRunner")); return; }
+    const steps = buildRecommendedSteps(job, groups, benchPort, modelId, labelText);
+    if (!validateRecommendedSteps(job, steps)) { setError(t("quality.retry.queueAmbiguous")); return; }
+    stopPoll();
+    const queueId = ++queueTokenRef.current;
+    queueParentRef.current = job; setRetryReviewJobId(null);
+    setQueueSync(createRetryQueue(queueId, sparkId, targetKey, job.benchId, steps));
+    void launchQueueStep(queueId, 0);
+  };
+
   const handleStartRetry = async (selectedIds: string[], retryBounded: boolean, labelText: string, retryAssisted: boolean, retryRequireCalc = false, retryVerify = false) => {
-    if (!job || retryReviewJobId !== job.benchId || currentIsRetry || startLockRef.current || isRunning) return;
+    if (!job || retryReviewJobId !== job.benchId || currentIsRetry || startLockRef.current || queueStartRef.current !== 0 || isRunning || queueRef.current?.status === "running") return;
     const bounded = canBoundRetry && retryBounded;
     const verify = bounded && retryVerify && !retryAssisted && !retryRequireCalc;
     const assisted = bounded && retryAssisted && !verify;
@@ -1885,7 +2017,7 @@ export function QualityBenchDialog({
   };
 
   const handleStart = async () => {
-    if (startLockRef.current || retryReviewOpen) return;
+    if (startLockRef.current || queueStartRef.current !== 0 || retryReviewOpen || queueRef.current?.status === "running") return;
     const sizes = longSizes.filter(sizeFits);
     if (categories.includes("long") && sizes.length === 0) {
       setError("Select at least one long-context size that fits this model");
@@ -1896,6 +2028,7 @@ export function QualityBenchDialog({
     startLockRef.current = true;
     setStarting(true);
     setError(null);
+    queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null);
     setJob(null);
     setCompareId("");
     try {
@@ -1924,6 +2057,7 @@ export function QualityBenchDialog({
 
   const handleCancel = async () => {
     if (!job || job.status !== "running") return;
+    haltQueue("stopped", t("quality.retry.queueStoppedCancelled"));
     try {
       const j = await cancelQualityBench(sparkId, job.benchId);
       setJob(j);
@@ -1935,6 +2069,7 @@ export function QualityBenchDialog({
 
   const handlePauseResume = async () => {
     if (!job || job.status !== "running") return;
+    if (!job.paused) haltQueue("stopped", t("quality.retry.queueStoppedPaused"));
     try {
       const j = job.paused ? await resumeQualityBench(sparkId, job.benchId) : await pauseQualityBench(sparkId, job.benchId);
       setJob(j);
@@ -1964,7 +2099,9 @@ export function QualityBenchDialog({
   };
 
   const handleNewRun = () => {
+    if (queueRef.current?.status === "running") return;
     stopPoll();
+    queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null);
     setJob(null);
     setError(null);
     setCompareId("");
@@ -2010,7 +2147,7 @@ export function QualityBenchDialog({
 
   // History rows are summaries; fetch the full run (per-item rows) before showing it.
   const handleView = (id: string) => {
-    if (isRunning) return;
+    if (isRunning || queueRef.current?.status === "running") return;
     setRetryReviewJobId(null);
     setError(null);
     void getQualityBench(sparkId, id)
@@ -2072,7 +2209,7 @@ export function QualityBenchDialog({
           {starting ? t("quality.starting") : t("quality.resumeSaved", { count: job.progress.done })}
         </button>
       ) : null}
-      <button type="button" className={`btn ${job?.resumable ? "" : "btn--primary"}`} onClick={() => void handleStart()} disabled={starting || categories.length === 0 || retryReviewOpen}>
+      <button type="button" className={`btn ${job?.resumable ? "" : "btn--primary"}`} onClick={() => void handleStart()} disabled={starting || categories.length === 0 || retryReviewOpen || queueRunning}>
         {starting ? t("quality.starting") : t("quality.run")}
       </button>
     </>
@@ -2370,7 +2507,7 @@ export function QualityBenchDialog({
               <EngineLine job={job} />
               <RunWarnings job={job} />
 
-              {retryReviewOpen && <QualityRetryReview key={job.benchId} sourceJob={job} rows={retryCandidates} canBound={canBoundRetry} submitting={starting} onCancel={() => setRetryReviewJobId(null)} onSubmit={(ids, bounded, lbl, assisted, reqCalc, verify) => void handleStartRetry(ids, bounded, lbl, assisted, reqCalc, verify)} />}
+              {retryReviewOpen && <QualityRetryReview key={job.benchId} sparkId={sparkId} benchPort={benchPort} runner={runner} sourceJob={job} rows={retryCandidates} canBound={canBoundRetry} submitting={starting} onCancel={() => setRetryReviewJobId(null)} onSubmit={(ids, bounded, lbl, assisted, reqCalc, verify) => void handleStartRetry(ids, bounded, lbl, assisted, reqCalc, verify)} onSubmitRecommended={handleStartRecommendedQueue} />}
 
               {currentIsRetry ? (
                 <><QualityRetryComparison sparkId={sparkId} job={job} onOpenParent={handleView} />{hasItems && <ItemTable job={job} />}</>
@@ -2467,6 +2604,9 @@ export function QualityBenchDialog({
     ) : null;
 
   const runnerNotice = <BenchRunnerNotice runner={runner} />;
+  const queueNotice = retryQueue ? (
+    <RetryQueueBanner queue={retryQueue} activeBenchId={job?.benchId ?? null} canViewStep={!isRunning && !starting && !queueRunning} onStopRemaining={handleStopRemainingQueue} onDismiss={() => { queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null); }} onViewStep={handleView} />
+  ) : null;
 
   if (isPage) {
     return (
@@ -2482,6 +2622,7 @@ export function QualityBenchDialog({
       >
         {runnerNotice}
         {error && <p className="bench-sheet__error">{error}</p>}
+        {queueNotice}
         {isRunning && <PageCard title={t("dialog.progress")}>{progressNode}</PageCard>}
         {showResults && (
           <PageCard
@@ -2540,7 +2681,7 @@ export function QualityBenchDialog({
               onCompare={showResults && hasItems && !currentIsRetry ? setCompareId : undefined}
               compareId={compareId}
               onDelete={(id) => void handleDelete(id)}
-              busy={isRunning || starting}
+              busy={isRunning || starting || queueRunning}
             />
           </PageCard>
         )}
@@ -2571,7 +2712,7 @@ export function QualityBenchDialog({
               {job?.config.label ? ` · ${job.config.label}` : ""}
             </p>
           </div>
-          <BenchSwitcher active="quality" onSwitch={onSwitchBench} disabled={isRunning || starting} />
+          <BenchSwitcher active="quality" onSwitch={onSwitchBench} disabled={isRunning || starting || queueRunning} />
           <button type="button" className="bench-sheet__close" onClick={onClose} aria-label={t("dialog.close")}>
             <XIcon className="h-4 w-4" />
           </button>
@@ -2585,6 +2726,8 @@ export function QualityBenchDialog({
           {runnerNotice}
 
           {error && <p className="bench-sheet__error">{error}</p>}
+
+          {queueNotice}
 
           {progressNode}
 

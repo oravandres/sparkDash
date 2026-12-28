@@ -568,6 +568,8 @@ The last 30 runs per unit are kept in `config/quality-bench-history.json`, with 
 
 **Verify reasoning retries.** Bounded MMLU-Pro subset retries on `ds41-fast` (64k+ context) also offer an independent, off-by-default `verifyReasoning: true` diagnostic option, mutually exclusive with `assistedRetry` / `requireCalculator`. It adds a single generic reasoning check before the unchanged `Answer: <letter>` instruction without a calculator, extra model calls, answer hints or prior-output review, and keeps runs separate from official scores, standard retries, references and comparisons. Updated remote runners advertise `capabilities.verifyReasoning`; when an older remote runner lacks it, the dashboard rejects `verifyReasoning` start and resume requests before sending them while leaving legacy requests unchanged.
 
+**Recommended MMLU-Pro retries.** In **Retry failed items**, **Manual** stays the default. Eligible suite v2 `ds41-fast` (64k+ context) runs also offer an advisory **Recommended retries** view. It suggests a retry mode per failed MMLU-Pro item from static hints (with no answer keys or past replies), puts request errors and empty cutoffs into standard retry first, shows MMLU-Pro-Clean v1.3.1 flags and local review notes, and skips flagged, review-only, unknown, and already recovered items from earlier retries by default while letting you change any item. **Run recommended retries** starts 1 retry job per selected group in order from the browser. Keep the page open to start remaining groups, or use **Stop remaining groups**. If the page closes or disconnects, the active job keeps running and later groups do not start. All retry scores stay separate from official scores and the original run.
+
 <sub>Quality bench by Mia's AI Lab.</sub>
 
 ---
