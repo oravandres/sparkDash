@@ -2999,7 +2999,8 @@ app.get("*splat", (_req, res) => {
   if (!dir) {
     return res.status(503).type("text").send(FRONTEND_MISSING_MESSAGE);
   }
-  res.sendFile(path.join(dir, "index.html"));
+  // Pass dir as root so dot-prefixed ancestor directories (e.g. ~/.local) do not trip send's dotfile 404.
+  res.sendFile("index.html", { root: dir });
 });
 
 // ─── Process-level safety net ─────────────────────────────
