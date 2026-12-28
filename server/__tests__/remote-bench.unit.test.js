@@ -17,21 +17,22 @@ import {
   parseRemoteBenchConfig,
 } from "../remoteBench.js";
 
-function makeJob({ benchId, sparkId = "sparky", port = 18000, status = "completed", startedAt = 1000, retryOf = undefined }) {
+function makeJob({ benchId, sparkId = "sparky", port = 18000, status = "completed", startedAt = 1000, retryOf = undefined, extraConfig = undefined }) {
   return {
     benchId, sparkId, status, startedAt, completedAt: status === "running" ? null : startedAt + 500,
-    config: { port, modelId: "GLM-5.3-Flash", ...(retryOf ? { retryOf } : {}) },
+    config: { port, modelId: "GLM-5.3-Flash", ...(retryOf ? { retryOf } : {}), ...(extraConfig || {}) },
     progress: { done: 1, total: 1 },
     results: { overallPct: 100, items: [{ id: "tok-1", ok: true }] },
   };
 }
 
-function createFakeRunnerTransport({ runnerId = "sparky", displayPort = 18000 } = {}) {
+function createFakeRunnerTransport({ runnerId = "sparky", displayPort = 18000, capabilities = undefined } = {}) {
   const state = {
     online: true,
     version: RUNNER_PROTOCOL_VERSION,
     runnerId,
     displayPort,
+    capabilities,
     decode: { active: null, history: [] },
     prefill: { active: null, history: [] },
     quality: { active: null, history: [] },
@@ -54,7 +55,7 @@ function createFakeRunnerTransport({ runnerId = "sparky", displayPort = 18000 } 
     const p = url.pathname;
     if (method === "GET" && p === "/v1/health") {
       const act = activeInfo();
-      return { transportOk: true, status: 200, json: { ok: true, version: state.version, runnerId: state.runnerId, displayPort: state.displayPort, activeKind: act.kind, activeBenchId: act.job?.benchId ?? null, activeCount: act.job ? 1 : 0 } };
+      return { transportOk: true, status: 200, json: { ok: true, version: state.version, runnerId: state.runnerId, displayPort: state.displayPort, ...(state.capabilities ? { capabilities: state.capabilities } : {}), activeKind: act.kind, activeBenchId: act.job?.benchId ?? null, activeCount: act.job ? 1 : 0 } };
     }
     if (method === "GET" && p === "/v1/state") {
       return {
@@ -62,6 +63,7 @@ function createFakeRunnerTransport({ runnerId = "sparky", displayPort = 18000 } 
         status: 200,
         json: {
           version: state.version, runnerId: state.runnerId, displayPort: state.displayPort,
+          ...(state.capabilities ? { capabilities: state.capabilities } : {}),
           decode: { active: state.decode.active, last: state.decode.history[0] ?? null, history: state.decode.history },
           prefill: { active: state.prefill.active, last: state.prefill.history[0] ?? null, history: state.prefill.history },
           quality: { active: state.quality.active, last: state.quality.history.find((j) => !j.config?.retryOf) ?? state.quality.history[0] ?? null, history: state.quality.history },
@@ -288,4 +290,38 @@ test("disconnect serves mirrored quality history/retries, evicts terminal cache 
   assert.equal((await client.withStartLock(async () => ({ status: 202, json: {} }))).status, 409);
   releaseFirst();
   assert.equal((await p1).status, 202);
+});
+
+test("old runner without requireCalculator capability is rejected pre-POST while optional assisted and upgraded runner succeed", async () => {
+  const { state, transport } = createFakeRunnerTransport();
+  const savedReq = makeJob({
+    benchId: "q-req-fail", status: "failed", startedAt: 2000, retryOf: "q-src",
+    extraConfig: { boundedThinking: true, assistedRetry: true, requireCalculator: true },
+  });
+  state.quality.history = [savedReq];
+  state.jobs.set(savedReq.benchId, savedReq);
+  const client = createRemoteBenchClient({ socketPath: "/unused", sparkId: "sparky", transport });
+  assert.equal(await client.sync(), true);
+
+  const reqBody = { port: 18000, retryOf: "q-src", retryItemIds: ["mmlupro-00001"], boundedThinking: true, assistedRetry: true, requireCalculator: true };
+  const rejected = await client.qualityStart(reqBody);
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.json.error, /requireCalculator/);
+  assert.equal(state.calls.some((c) => c.method === "POST" && c.reqPath === "/v1/quality"), false);
+
+  const resumeBlocked = await client.qualityResume("q-req-fail", {});
+  assert.equal(resumeBlocked.status, 409);
+  assert.equal(state.calls.some((c) => c.method === "POST" && c.reqPath.endsWith("/resume")), false);
+
+  // Optional assistedRetry without requireCalculator still works against an old runner
+  const optOk = await client.qualityStart({ port: 18000, retryOf: "q-src", retryItemIds: ["mmlupro-00001"], boundedThinking: true, assistedRetry: true });
+  assert.equal(optOk.status, 202);
+  state.quality.active = null;
+
+  // Upgraded runner advertising capabilities.requireCalculator accepts start and forwards requireCalculator: true
+  state.capabilities = { requireCalculator: true };
+  const reqOk = await client.qualityStart(reqBody);
+  assert.equal(reqOk.status, 202);
+  const lastPost = [...state.calls].reverse().find((c) => c.method === "POST" && c.reqPath === "/v1/quality");
+  assert.equal(lastPost?.body?.requireCalculator, true);
 });

@@ -233,6 +233,9 @@ test("runner enforces unit isolation, rejects forbidden fields/auth headers, and
   t.after(() => runner.close());
 
   assert.deepEqual((await runner.dispatch("GET", "/v1/quality?historyPort=all")).json.history.map((h) => h.benchId), ["q-prior", "q-old-port", "q-old-host"]);
+  assert.equal((await runner.dispatch("GET", "/v1/health")).json.capabilities?.requireCalculator, true);
+  assert.equal((await runner.dispatch("GET", "/v1/state")).json.capabilities?.requireCalculator, true);
+  assert.equal((await runner.dispatch("POST", "/v1/quality", { port: 18000, retryOf: "q-prior", retryItemIds: ["tok-fixed-11"], boundedThinking: true, requireCalculator: true })).status, 400);
   assert.equal((await runner.dispatch("GET", "/v1/quality/q-other-unit")).status, 404);
   assert.equal((await runner.dispatch("GET", "/v1/health", null, { authorization: "Bearer leak" })).status, 400);
 

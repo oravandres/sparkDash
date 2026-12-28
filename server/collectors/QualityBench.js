@@ -156,11 +156,19 @@ export function normalizeQualityOptions(raw = {}) {
   if (assistedRetry && r.boundedThinking !== true) {
     throw badRequest("assistedRetry requires boundedThinking: true");
   }
+  if (r.requireCalculator !== undefined && typeof r.requireCalculator !== "boolean") {
+    throw badRequest("requireCalculator must be a boolean");
+  }
+  const requireCalculator = r.requireCalculator === true;
+  if (requireCalculator && !assistedRetry) {
+    throw badRequest("requireCalculator requires assistedRetry: true");
+  }
   return {
     categories, longSizes, longItems, concurrency, label, noiseFloor,
     ...(retry || {}),
     ...(r.boundedThinking === true ? { boundedThinking: true } : {}),
     ...(assistedRetry ? { assistedRetry: true } : {}),
+    ...(requireCalculator ? { requireCalculator: true } : {}),
   };
 }
 
@@ -231,11 +239,12 @@ function requestBody(modelId, item, prompt) {
  * One item: request and score.
  * @returns {Promise<object>} item row
  */
-export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiKey = null, assistedRetry = false }) {
+export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiKey = null, assistedRetry = false, requireCalculator = false, streamRequest = runStreamingRequest }) {
   const basePrompt = item.category === "long" ? buildLongPrompt(item) : item.prompt;
   const reserve = item.answerReserve || 0;
   const assisted = Boolean(assistedRetry && item.category === "mmlupro" && reserve && item.thinking);
-  const firstPrompt = assisted ? buildAssistedFirstPrompt(basePrompt) : basePrompt;
+  const requiredCalc = Boolean(assisted && requireCalculator);
+  const firstPrompt = assisted ? buildAssistedFirstPrompt(basePrompt, { requireCalculator: requiredCalc }) : basePrompt;
   const timeoutMs = timeoutMsForItem(item);
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
@@ -250,7 +259,7 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
   }, timeoutMs);
   const t0 = performance.now();
   try {
-    const request = (thinking, maxTokens, promptText) => runStreamingRequest(
+    const request = (thinking, maxTokens, promptText) => streamRequest(
       `${baseUrl}/v1/chat/completions`,
       requestBody(modelId, { ...item, thinking, maxTokens }, promptText),
       ctrl.signal,
@@ -272,7 +281,7 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
           rawAnswer: first.answer,
         })
       : null;
-    const fallback = Boolean(canLeg2 && !useCalc && first.finishReason === "length" && !firstVisible.trim());
+    const fallback = Boolean(canLeg2 && !requiredCalc && !useCalc && first.finishReason === "length" && !firstVisible.trim());
     let secondPrompt = null;
     let carriedDraft = false;
     if (useCalc) {
@@ -292,8 +301,10 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
       ? attempts.reduce((n, r) => n + r.usage.reasoningTokens, 0) : null;
     const completionTokens = attempts.reduce((n, r) => n + r.completionTokens, 0);
     const estimated = attempts.some(r => !(r.usage?.completionTokens > 0));
-    const interrupted = !result.finishReason && (!result.streamDone || !visibleAnswer(answer).trim());
-    const failed = timedOut || result.error || interrupted;
+    const interrupted = !result.finishReason && ((requiredCalc && !usedReserve) || !result.streamDone || !visibleAnswer(answer).trim());
+    const abortedLeg2 = Boolean(requiredCalc && !usedReserve && ctrl.signal.aborted && !timedOut && !result.error);
+    const failed = timedOut || result.error || interrupted || abortedLeg2;
+    const calculatorRequiredUnmet = Boolean(requiredCalc && !useCalc && !failed && first.finishReason !== "length");
     const row = {
       id: item.id,
       category: item.category,
@@ -308,6 +319,7 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
       ...(fallback ? { answerFallback: true } : {}),
       ...(useCalc ? { calculationCount: calc.results.length } : {}),
       ...(calcDiagnostics ? { calcDiagnostics } : {}),
+      ...(calculatorRequiredUnmet ? { calculatorRequiredUnmet: true } : {}),
       ...(carriedDraft ? { carriedDraft: true } : {}),
       promptTokens: attempts.reduce((n, r) => n + (r.usage?.promptTokens ?? r.prefillTokens), 0),
       // Reasoning as the server counted it (null when it reports none), and the reasoning text's
@@ -331,6 +343,15 @@ export async function runQualityItem({ baseUrl, modelId, item, abortSignal, apiK
     }
     if (interrupted) {
       row.error = "Incomplete response stream (missing finish reason)";
+      return row;
+    }
+    if (abortedLeg2) {
+      row.error = "Request aborted";
+      return row;
+    }
+    if (requiredCalc && !useCalc) {
+      row.reply = replyKeep(item, answer);
+      row.detail = hasFinalMmlu ? "calculator required before final answer" : "no valid CALC request";
       return row;
     }
     const s = scoreItem(item, answer);
@@ -395,6 +416,7 @@ export function isResumable(record) {
     if (c.assistedRetry !== true || !c.retryOf || c.boundedThinking !== true) return false;
     if (!Array.isArray(c.categories) || c.categories.length !== 1 || c.categories[0] !== "mmlupro") return false;
   }
+  if (c.requireCalculator !== undefined && (c.requireCalculator !== true || c.assistedRetry !== true)) return false;
   const total = Number(record.progress?.total) || 0;
   const done = Number(record.progress?.done) || 0;
   return total > 0 && done < total && done > 0 && Array.isArray(record.results?.items);
@@ -557,7 +579,7 @@ export class QualityBenchManager {
       const p = Number(port);
       return list.find((j) => j.config?.port === p && j.results?.items?.length > 0) || list.find((j) => j.config?.port === p) || null;
     };
-    const standard = hist.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry);
+    const standard = hist.filter((j) => !j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator);
     if (port != null) {
       const match = pickPort(standard) || pickPort(hist);
       if (match) return withResumable(match);
@@ -587,7 +609,7 @@ export class QualityBenchManager {
   getFleetSummaries() {
     const out = [];
     for (const [sparkId, list] of this.historyBySpark.entries()) {
-      for (const j of list) if (!j.config?.retryOf && !j.config?.assistedRetry) out.push({ ...summaryOf(j), sparkId });
+      for (const j of list) if (!j.config?.retryOf && !j.config?.assistedRetry && !j.config?.requireCalculator) out.push({ ...summaryOf(j), sparkId });
     }
     out.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
     return out;
@@ -629,7 +651,7 @@ export class QualityBenchManager {
     const job = knownJob || this.getJob(benchId);
     if (!job || job.sparkId !== sparkId) return { ok: false, reason: "missing" };
     if (job.status === "running") return { ok: false, reason: "running" };
-    if (job.config?.retryOf || job.config?.assistedRetry) return { ok: false, reason: "retry" };
+    if (job.config?.retryOf || job.config?.assistedRetry || job.config?.requireCalculator) return { ok: false, reason: "retry" };
     const key = qualityFamilyKey(job.config?.modelId);
     if (!key) return { ok: false, reason: "no-model" };
     this.references[key] = { sparkId, benchId, modelId: job.config.modelId, pinnedAt: Date.now() };
@@ -1077,7 +1099,7 @@ export class QualityBenchManager {
       throw err;
     }
     if (!isResumable(record)) {
-      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined || record.config?.assistedRetry !== undefined;
+      const badRetry = record.config?.retryOf !== undefined || record.config?.retryItemIds !== undefined || record.config?.assistedRetry !== undefined || record.config?.requireCalculator !== undefined;
       const err = new Error(
         record.status === "completed"
           ? "This run finished; nothing to resume"
@@ -1247,7 +1269,7 @@ export class QualityBenchManager {
   _updateSummary(job) {
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry || job.config.requireCalculator ? null : overallPct;
     // Early warning while the run is still going, so a model that ignores "thinking off" is
     // noticed after ten rows rather than after a wasted hour.
     job.results.warnings = thinkingWarnings(job.results.items);
@@ -1260,7 +1282,7 @@ export class QualityBenchManager {
     job.results.items.sort(bySuite);
     const { categories, overallPct } = summarize(job.results.items);
     job.results.categories = categories;
-    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry ? null : overallPct;
+    job.results.overallPct = job.config.profile === "custom" || job.config.retryOf || job.config.assistedRetry || job.config.requireCalculator ? null : overallPct;
     job.results.warnings = thinkingWarnings(job.results.items, { final: true });
     // WP1 intervals: the overall's stratified bootstrap and the prompt-clustered long-recall interval.
     const intervals = qualityIntervals(job.results.items);
@@ -1385,6 +1407,9 @@ export class QualityBenchManager {
         if (items.length !== allowed.size) {
           throw new Error("Selected retry items could not be regenerated from the canonical suite");
         }
+        if (job.config.requireCalculator && !job.config.assistedRetry) {
+          throw new Error("requireCalculator requires assistedRetry: true");
+        }
         if (job.config.assistedRetry && !items.every((it) => it.category === "mmlupro" && it.thinking && it.answerReserve > 0)) {
           throw new Error("Assisted retry is only available for bounded-thinking mmlupro items");
         }
@@ -1503,6 +1528,7 @@ export class QualityBenchManager {
                   abortSignal: signal,
                   apiKey: job._apiKey,
                   assistedRetry: Boolean(job.config.assistedRetry),
+                  requireCalculator: Boolean(job.config.requireCalculator),
                 });
               }
               job._inFlight -= 1;

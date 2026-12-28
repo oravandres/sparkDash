@@ -1,7 +1,7 @@
 import type { LlmBenchTarget, QualityBenchJob, QualityCalcDiagnosticOutcome, QualityCalcDiagnostics, QualityCategory, QualityItemResult, StartQualityBenchRequest } from "../../api/types";
 import { QUALITY_CATEGORIES, qualityRetryable, qualityRowUnscored } from "../../shared/qualityBench.js";
 
-export type RetryRowStatus = "pass" | "wrong" | "emptyCutoff" | "cutoff" | "error" | "disputed";
+export type RetryRowStatus = "pass" | "wrong" | "calcUnmet" | "emptyCutoff" | "cutoff" | "error" | "disputed";
 export type RetryOutcome = "recovered" | "stillMissed" | "cutoff" | "error";
 export type LocalMmluProReviewReason = "multipleTrue" | "descartesRoots" | "roundingPair" | "anatomyAmbiguous" | "bookXReading";
 export type LocalMmluProReviewConfidence = "high" | "medium" | "unconfirmed";
@@ -25,6 +25,9 @@ export const isRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefin
 export const isAssistedRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefined): boolean =>
   isRetryJob(job) && job?.config?.assistedRetry === true;
 
+export const isRequiredCalcRetryJob = (job: Pick<QualityBenchJob, "config"> | null | undefined): boolean =>
+  isAssistedRetryJob(job) && job?.config?.requireCalculator === true;
+
 export function canAssistRetrySelection(rows: readonly QualityItemResult[], selectedIds: Iterable<string>, canBound: boolean, boundedThinking: boolean): boolean {
   if (!canBound || !boundedThinking) return false;
   const idSet = new Set(selectedIds);
@@ -46,6 +49,7 @@ export function retryRowStatus(row: QualityItemResult): RetryRowStatus {
   const why = qualityRowUnscored(row);
   if (why === "error" || why === "disputed") return why;
   if (why === "truncated") return isAnswerlessCutoff(row) ? "emptyCutoff" : "cutoff";
+  if (!row.ok && row.calculatorRequiredUnmet === true) return "calcUnmet";
   return row.ok ? "pass" : "wrong";
 }
 
@@ -74,11 +78,13 @@ export function buildRetryRequest(
   fallbackModelId: string | null,
   label: string,
   assistedRetry = false,
+  requireCalculator = false,
 ): StartQualityBenchRequest {
   const idSet = new Set(selectedIds);
   const picked = retryableRows(sourceJob).filter((r) => idSet.has(r.id));
   const catSet = new Set(picked.map((r) => r.category));
   const assist = Boolean(assistedRetry && boundedThinking && picked.length > 0 && picked.every((r) => r.category === "mmlupro"));
+  const reqCalc = Boolean(assist && requireCalculator);
   const cfg = sourceJob.config;
   return {
     port: Number.isInteger(cfg.port) ? cfg.port : fallbackPort,
@@ -87,6 +93,7 @@ export function buildRetryRequest(
     retryItemIds: picked.map((r) => r.id),
     boundedThinking,
     ...(assist ? { assistedRetry: true as const } : {}),
+    ...(reqCalc ? { requireCalculator: true as const } : {}),
     concurrency: cfg.concurrency,
     ...(catSet.has("long") && cfg.longSizes?.length ? { longSizes: cfg.longSizes, longItems: cfg.longItems } : {}),
     label: label.trim(),
@@ -120,7 +127,7 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
     QualityCategory,
     { total: number; recovered: number; stillMissed: number; cutoffs: number; errors: number }
   >();
-  const totals = { recovered: 0, stillMissed: 0, cutoffs: 0, errors: 0, calculations: 0, itemsWithCalculations: 0, carriedDrafts: 0 };
+  const totals = { recovered: 0, stillMissed: 0, cutoffs: 0, errors: 0, calculations: 0, itemsWithCalculations: 0, carriedDrafts: 0, calculatorUnmet: 0 };
   const rows = (retryJob.results.items ?? []).map((row) => {
     const after = retryRowStatus(row);
     const outcome: RetryOutcome =
@@ -136,6 +143,7 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
     const key = outcome === "cutoff" ? "cutoffs" : outcome === "error" ? "errors" : outcome;
     const calculationCount = typeof row.calculationCount === "number" && row.calculationCount > 0 ? row.calculationCount : 0;
     const carriedDraft = row.carriedDraft === true;
+    const calculatorRequiredUnmet = after === "calcUnmet";
     b.total += 1;
     totals[key] += 1;
     if (calculationCount > 0) {
@@ -143,6 +151,7 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
       totals.itemsWithCalculations += 1;
     }
     if (carriedDraft) totals.carriedDrafts += 1;
+    if (calculatorRequiredUnmet) totals.calculatorUnmet += 1;
     b[key] += 1;
     catMap.set(row.category, b);
     return {
@@ -157,6 +166,7 @@ export function summarizeRetryComparison(retryJob: QualityBenchJob, parentJob: Q
       calculationCount,
       calcDiagnostics: normalizeCalcDiagnostics(row.calcDiagnostics),
       carriedDraft,
+      calculatorRequiredUnmet,
     };
   });
   return {
