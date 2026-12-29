@@ -10,6 +10,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { SparkRegistry } from "./sparks/SparkRegistry.js";
 import { resolveFrontendDir, FRONTEND_MISSING_MESSAGE } from "./frontendDir.js";
+import { createFrontendStaticMiddleware } from "./staticAssets.js";
 import { SparkMonitor } from "./sparks/SparkMonitor.js";
 import { LlmProbe } from "./collectors/LlmProbe.js";
 import { detectLlmMovedToWorker, reconcileMovedEngineHints } from "./sparks/LlmMovedToWorker.js";
@@ -2985,13 +2986,7 @@ app.get("/metrics", (_req, res) => {
 });
 
 // ─── Static files (built frontend) ───────────────────────
-const staticByDir = new Map();
-app.use((req, res, next) => {
-  const dir = resolveFrontendDir(ROOT);
-  if (!dir) return next();
-  if (!staticByDir.has(dir)) staticByDir.set(dir, express.static(dir));
-  return staticByDir.get(dir)(req, res, next);
-});
+app.use(createFrontendStaticMiddleware(() => resolveFrontendDir(ROOT)));
 
 // ─── SPA fallback (Express v5 wildcard) ───────────────────
 app.get("*splat", (_req, res) => {
