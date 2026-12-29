@@ -24,6 +24,11 @@ const row = (id: string, category: QualityCategory, extra: Partial<QualityItemRe
 });
 const PRESET_IDS = [...Array.from({ length: 10 }, (_, i) => `tok-${String(i + 1).padStart(2, "0")}`), "mmlupro-0001", "mmlupro-0002", "mmlupro-0003", "math500-0001"];
 const btn = (root: ParentNode, text: string) => [...root.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement;
+const openLatest = async (root: ParentNode) => { await act(async () => (root.querySelector(".q-latest button.btn--primary") as HTMLButtonElement).click()); await flush(); };
+const openHistoryRow = async (root: ParentNode, index = 0) => {
+  const rowBtn = root.querySelectorAll(".bp-table tbody tr")[index]?.querySelector("button") as HTMLButtonElement;
+  await act(async () => rowBtn.click()); await flush();
+};
 
 function mixedParentJob(): QualityBenchJob {
   const items: QualityItemResult[] = [
@@ -69,9 +74,11 @@ describe("Quality retry workflow", () => {
     const parent = mixedParentJob();
     let resolveStart!: (j: QualityBenchJob) => void;
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
     vi.mocked(startQualityBench).mockImplementation(() => new Promise((r) => { resolveStart = r; }));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DeepSeek-V4.1-Flash-1214" contextLength={1048576} engine="ds41-fast" />);
     await flush();
+    await openLatest(container);
     expect([...container.querySelectorAll('.qrun__profile input[type="radio"]')].map((r) => (r as HTMLInputElement).checked)).toEqual([true, false]);
     expect(container.querySelector(".qrun__note")?.textContent).toContain("Recommended on ds41-fast");
     expect(container.textContent).toContain("single count of positive roots");
@@ -101,11 +108,12 @@ describe("Quality retry workflow", () => {
     const parent = mixedParentJob();
     const other: QualityBenchJob = { ...parent, benchId: "b-other", config: { ...parent.config, label: "other" }, results: { ...parent.results, items: [row("qa-0001", "qa")] } };
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent, other], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(other);
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === "b-full-2239" ? parent : other));
     vi.mocked(startQualityBench).mockResolvedValue({ ...other, status: "running" });
     const modal = render(<QualityBenchDialog open sparkId="s1" llmPort={18000} modelId="DeepSeek-V4.1-Flash-1214" contextLength={1048576} engine="ds41-fast" />);
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     await act(async () => btn(dialog, "Retry failed items").click());
     expect(btn(dialog, "Run again")).toBeUndefined();
     await act(async () => (dialog.querySelectorAll('input[type="radio"]')[1] as HTMLInputElement).click());
@@ -115,6 +123,7 @@ describe("Quality retry workflow", () => {
     vi.mocked(startQualityBench).mockClear();
     const page = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DeepSeek-V4.1-Flash-1214" contextLength={1048576} engine="vllm" />);
     await flush();
+    await openLatest(page.container);
     await act(async () => btn(page.container, "Retry failed items").click());
     expect(page.container.querySelector(".q-retry")?.textContent).toContain("requires ds41-fast");
     await act(async () => btn(page.container, "View").click());
@@ -129,9 +138,11 @@ describe("Quality retry workflow", () => {
   it("shows subset comparison vs parent distinct from normal score/compare/history and supports zh-CN", async () => {
     const parent = mixedParentJob(), retry = finishedRetryJob(parent);
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: retry, history: [retry, parent], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === retry.benchId ? retry : parent));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DeepSeek-V4.1-Flash-1214" contextLength={1048576} engine="ds41-fast" />);
-    await flush(); await flush();
+    await flush();
+    await openHistoryRow(container, 0);
+    await flush();
     expect(getQualityBench).toHaveBeenCalledWith("s1", "b-full-2239");
     expect(container.querySelector(".q-score__ring")).toBeNull();
     expect(btn(container, "Pin as reference")).toBeUndefined();

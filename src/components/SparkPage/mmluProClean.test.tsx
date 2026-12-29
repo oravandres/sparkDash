@@ -177,6 +177,8 @@ describe("MMLU-Pro-Clean UI & localization", () => {
 
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="Test-Model" contextLength={65536} engine="ds41-fast" />);
     await flush();
+    await act(async () => (container.querySelector(".q-latest button.btn--primary") as HTMLButtonElement).click());
+    await flush();
     expect(container.textContent).toContain("262/298 items");
     expect(container.textContent).toContain("87.9%");
     expect(container.textContent).toContain("Audited ");
@@ -241,7 +243,10 @@ describe("MMLU-Pro-Clean UI & localization", () => {
     ];
     for (const [idx, bad] of cases.entries()) {
       vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: bad, history: [bad], defaults });
+      vi.mocked(getQualityBench).mockResolvedValue(bad);
       const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="Test-Model" contextLength={65536} />);
+      await flush();
+      await act(async () => (container.querySelector(".q-latest button.btn--primary") as HTMLButtonElement).click());
       await flush();
       expect(container.querySelector(".q-clean")).toBeNull();
       if (idx === 3) expect(container.textContent).not.toContain("MMLU-Pro-Clean");

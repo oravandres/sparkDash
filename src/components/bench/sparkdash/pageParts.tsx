@@ -79,6 +79,7 @@ function formatWhen(ts: number): string {
 export function HistoryTable({
   rows,
   activeId,
+  loadingId = null,
   labelHeader,
   onView,
   onCompare,
@@ -88,6 +89,7 @@ export function HistoryTable({
 }: {
   rows: readonly HistoryRow[];
   activeId: string | null;
+  loadingId?: string | null;
   labelHeader: string;
   onView: (id: string) => void;
   /** Quality only: pick a run to compare the open one against. */
@@ -138,7 +140,8 @@ export function HistoryTable({
                 <button
                   type="button"
                   className="btn btn--sm"
-                  disabled={busy || r.id === activeId}
+                  disabled={busy || r.id === activeId || r.id === loadingId}
+                  aria-busy={r.id === loadingId || undefined}
                   onClick={() => onView(r.id)}
                 >
                   {r.id === activeId ? t("history.open") : t("history.view")}

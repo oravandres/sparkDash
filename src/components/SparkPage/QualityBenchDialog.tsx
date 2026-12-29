@@ -1513,6 +1513,20 @@ function PlainVerdictCard({
   );
 }
 
+/** Pick the latest completed run (preferring a standard run on `port`), else the newest saved run. */
+export function pickLatestQualityRun(history: readonly QualityBenchJob[], port: number | null): QualityBenchJob | null {
+  if (!history.length) return null;
+  const pickFrom = (list: readonly QualityBenchJob[]) => {
+    if (!list.length) return null;
+    const standard = list.filter((j) => !isRetryJob(j) && !j.config.assistedRetry && !j.config.requireCalculator && !j.config.verifyReasoning);
+    const pickPort = (rows: readonly QualityBenchJob[]) =>
+      port == null || !Number.isInteger(port) ? null
+        : rows.find((j) => j.config.port === port && (j.results?.itemCount ?? j.results?.items?.length ?? 0) > 0) ?? rows.find((j) => j.config.port === port) ?? null;
+    return pickPort(standard) ?? pickPort(list) ?? standard[0] ?? list[0] ?? null;
+  };
+  return pickFrom(history.filter((j) => j.status === "completed")) ?? pickFrom(history);
+}
+
 export function QualityBenchDialog({
   open: openProp = true,
   onClose = () => {},
@@ -1540,6 +1554,7 @@ export function QualityBenchDialog({
   const isPage = variant === "page";
   const open = isPage || openProp;
   const profileGroup = useId();
+  const latestSummaryId = useId();
   const [categories, setCategories] = useState<QualityCategory[]>([...QUALITY_DEFAULT_CATEGORIES]);
   const [longSizes, setLongSizes] = useState<number[]>([...QUALITY_DEFAULT_LONG_SIZES]);
   const [longItems, setLongItems] = useState(String(QUALITY_DEFAULT_LONG_ITEMS));
@@ -1579,9 +1594,14 @@ export function QualityBenchDialog({
   }, [infoFor]);
   const [starting, setStarting] = useState(false);
   const [loadingLast, setLoadingLast] = useState(false);
+  const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
   const [retryQueue, setRetryQueue] = useState<RetryQueueState | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollEpochRef = useRef(0), queueTokenRef = useRef(0), queueStartSeqRef = useRef(0), queueStartRef = useRef(0), mountedRef = useRef(true);
+  const viewReqSeqRef = useRef(0), historyReqSeqRef = useRef(0), historyInFlightSeqRef = useRef<number | null>(null);
+  const jobRef = useRef<QualityBenchJob | null>(null), loadingRunIdRef = useRef<string | null>(null);
+  jobRef.current = job;
+  loadingRunIdRef.current = loadingRunId;
   const queueRef = useRef<RetryQueueState | null>(null), queueParentRef = useRef<QualityBenchJob | null>(null);
   const onPollJobRef = useRef<(benchId: string, polled: QualityBenchJob, pollQueueId: number | null) => void>(() => {});
   const onPollErrorRef = useRef<(benchId: string, runnerDown: boolean, pollQueueId: number | null) => void>(() => {});
@@ -1589,7 +1609,21 @@ export function QualityBenchDialog({
   const targetKey = `${sparkId}:${benchPort}:${remoteTarget ? formatLlmBaseUrl(remoteTarget) : "local"}`;
   const liveCtxRef = useRef({ open, targetKey, sparkId, engine, contextLength, benchPort, remoteTarget });
   liveCtxRef.current = { open, targetKey, sparkId, engine, contextLength, benchPort, remoteTarget };
+  const setJobSync = useCallback((next: QualityBenchJob | null) => { jobRef.current = next; if (mountedRef.current) setJob(next); }, []);
+  const setLoadingRunIdSync = useCallback((next: string | null) => { loadingRunIdRef.current = next; if (mountedRef.current) setLoadingRunId(next); }, []);
   const setQueueSync = useCallback((next: RetryQueueState | null) => { queueRef.current = next; if (mountedRef.current) setRetryQueue(next); }, []);
+  const applyRunningConfig = useCallback((running: QualityBenchJob) => {
+    const c = running.config;
+    if (Array.isArray(c?.categories) && c.categories.length) {
+      // A saved run may list a category that no longer exists (e.g. the removed Code one).
+      const known = c.categories.filter((x) => (QUALITY_CATEGORIES as readonly string[]).includes(x));
+      if (known.length) setCategories(known);
+    }
+    if (Array.isArray(c?.longSizes) && c.longSizes.length) setLongSizes(c.longSizes);
+    if (c?.longItems) setLongItems(String(c.longItems));
+    if (c?.concurrency) setConcurrency(String(c.concurrency));
+    setLabel(c?.label ?? "");
+  }, []);
   const haltQueue = useCallback((status: "stopped" | "failed", message: string, markCurrentFailed = false) => {
     const q = queueRef.current;
     if (!q || q.status !== "running") return;
@@ -1611,8 +1645,44 @@ export function QualityBenchDialog({
     }
   }, []);
   const prevTargetKey = useRef(targetKey);
-  useEffect(() => { if (prevTargetKey.current !== targetKey) { prevTargetKey.current = targetKey; setThinkingChoice("auto"); stopPoll(); queueTokenRef.current += 1; queueStartRef.current = 0; setStarting(false); queueParentRef.current = null; setQueueSync(null); } }, [targetKey, setQueueSync, stopPoll]);
-  useEffect(() => { if (!open) { stopPoll(); queueStartRef.current = 0; setStarting(false); haltQueue("stopped", t("quality.retry.queueStoppedClosed")); } }, [open, haltQueue, stopPoll, t]);
+  useEffect(() => {
+    if (prevTargetKey.current !== targetKey) {
+      prevTargetKey.current = targetKey;
+      setThinkingChoice("auto");
+      stopPoll();
+      viewReqSeqRef.current += 1;
+      historyReqSeqRef.current += 1;
+      historyInFlightSeqRef.current = null;
+      scopeRef.current = "all";
+      setHistoryScope("all");
+      setLoadingRunIdSync(null);
+      setJobSync(null);
+      setHistory([]);
+      setSeenPorts([]);
+      setCompareId("");
+      setCompareJob(null);
+      autoRefFor.current = null;
+      setRetryReviewJobId(null);
+      queueTokenRef.current += 1;
+      queueStartRef.current = 0;
+      setStarting(false);
+      queueParentRef.current = null;
+      setQueueSync(null);
+    }
+  }, [targetKey, setJobSync, setLoadingRunIdSync, setQueueSync, stopPoll]);
+  useEffect(() => {
+    if (!open) {
+      stopPoll();
+      viewReqSeqRef.current += 1;
+      historyReqSeqRef.current += 1;
+      historyInFlightSeqRef.current = null;
+      setLoadingRunIdSync(null);
+      setLoadingLast(false);
+      queueStartRef.current = 0;
+      setStarting(false);
+      haltQueue("stopped", t("quality.retry.queueStoppedClosed"));
+    }
+  }, [open, haltQueue, setLoadingRunIdSync, stopPoll, t]);
 
   const isRunning = job?.status === "running";
   const activeFidelityOnly = isRunning ? qualityThinkingProfile(job) === "fidelity-only" : setupFidelityOnly;
@@ -1623,10 +1693,10 @@ export function QualityBenchDialog({
   useEscape(onClose, open && !starting && !isPage);
   useBodyScrollLock(mounted && !isPage);
 
-  const applyHistory = useCallback((rows: QualityBenchJob[] | undefined) => {
+  const applyHistory = useCallback((rows: QualityBenchJob[] | undefined, scope: number | "all" = scopeRef.current) => {
     const list = rows ?? [];
     setHistory(list);
-    if (scopeRef.current === "all") {
+    if (scope === "all") {
       setSeenPorts(
         [...new Set(list.map((h) => h.config.port).filter((p): p is number => Number.isInteger(p)))].sort((a, b) => a - b)
       );
@@ -1644,27 +1714,31 @@ export function QualityBenchDialog({
       });
   }, [sparkId]);
 
-  const refreshHistory = useCallback(() => {
-    void listQualityBench(sparkId, benchPort, scopeRef.current)
+  const refreshHistory = useCallback((reqScope: number | "all" = scopeRef.current) => {
+    const reqSeq = ++historyReqSeqRef.current;
+    const reqTargetKey = liveCtxRef.current.targetKey;
+    historyInFlightSeqRef.current = reqSeq;
+    void listQualityBench(sparkId, benchPort, reqScope, "poll")
       .then((data) => {
-        applyHistory(data.history);
+        if (!mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey || historyReqSeqRef.current !== reqSeq || scopeRef.current !== reqScope) return;
+        applyHistory(data.history, reqScope);
         setRunner(data.runner ?? null);
+        setLoadingLast(false);
       })
       .catch(() => {
         /* history is optional */
-      });
+      })
+      .finally(() => { if (historyInFlightSeqRef.current === reqSeq) historyInFlightSeqRef.current = null; if (mountedRef.current && historyReqSeqRef.current === reqSeq) setLoadingLast(false); });
     refreshFleet();
-  }, [sparkId, benchPort, refreshFleet]);
+  }, [sparkId, benchPort, applyHistory, refreshFleet]);
 
-  const scopeMounted = useRef(false);
-  useEffect(() => {
-    if (!scopeMounted.current) {
-      scopeMounted.current = true;
-      return;
-    }
-    if (open) refreshHistory();
+  const handleHistoryScopeChange = (next: number | "all") => {
+    if (next === scopeRef.current) return;
+    scopeRef.current = next;
+    setHistoryScope(next);
     setCompareId("");
-  }, [historyScope, open, refreshHistory]);
+    if (open) refreshHistory(next);
+  };
 
   const startPolling = useCallback(
     (benchId: string, queueId: number | null = null) => {
@@ -1675,7 +1749,7 @@ export function QualityBenchDialog({
         void getQualityBench(sparkId, benchId)
           .then((j) => {
             if (pollEpochRef.current !== epoch || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) return;
-            setJob(j);
+            setJobSync(j);
             if (pollErrorRef.current) {
               pollErrorRef.current = false;
               setError(null);
@@ -1697,21 +1771,22 @@ export function QualityBenchDialog({
               setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
               return;
             }
-            void listQualityBench(sparkId, benchPort, scopeRef.current)
+            const reqScope = scopeRef.current;
+            void listQualityBench(sparkId, benchPort, reqScope)
               .then((data) => {
                 if (pollEpochRef.current !== epoch || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== pollTargetKey) return;
-                applyHistory(data.history);
+                if (scopeRef.current === reqScope) applyHistory(data.history, reqScope);
                 setRunner(data.runner ?? null);
                 if (data.runner && !data.runner.connected) return;
                 if (data.active) {
-                  setJob(data.active);
+                  setJobSync(data.active);
                   if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
                   if (data.active.benchId !== benchId) startPolling(data.active.benchId);
                   else if (data.active.status !== "running") stopPoll();
                   return;
                 }
                 if (data.last?.benchId === benchId) {
-                  setJob(data.last);
+                  setJobSync(data.last);
                   if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
                   stopPoll();
                   return;
@@ -1733,61 +1808,75 @@ export function QualityBenchDialog({
           });
       }, 1000);
     },
-    [sparkId, benchPort, stopPoll, refreshHistory]
+    [sparkId, benchPort, applyHistory, setJobSync, stopPoll, refreshHistory]
   );
 
+  const prevOpenRef = useRef(open);
   useEffect(() => {
+    const reopened = !prevOpenRef.current && open;
+    prevOpenRef.current = open;
     if (!open) {
       stopPoll();
       return;
     }
+    if (reopened) {
+      viewReqSeqRef.current += 1;
+      setLoadingRunIdSync(null);
+      setJobSync(null);
+      setCompareId("");
+      setCompareJob(null);
+      autoRefFor.current = null;
+      setRetryReviewJobId(null);
+    }
     let cancelled = false;
+    const reqSeq = ++historyReqSeqRef.current;
+    const reqScope = scopeRef.current;
+    const reqTargetKey = liveCtxRef.current.targetKey;
+    historyInFlightSeqRef.current = reqSeq;
     setLoadingLast(true);
     setError(null);
     setRunner(null);
-    void listQualityBench(sparkId, benchPort, scopeRef.current)
+    void listQualityBench(sparkId, benchPort, reqScope, "poll")
       .then((data) => {
-        if (cancelled) return;
-        applyHistory(data.history);
+        if (cancelled || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey || historyReqSeqRef.current !== reqSeq || scopeRef.current !== reqScope) return;
+        applyHistory(data.history, reqScope);
         setRunner(data.runner ?? null);
-        const current = data.active || data.last;
-        if (current) {
-          setJob(current);
-          // A new run starts from the Defaults preset, not from the last run's categories
-          // and settings. Only a run that is live right now is mirrored into the form
-          // (its controls are disabled while it runs).
-          const c = current.config;
-          if (current.status === "running") {
-            if (Array.isArray(c?.categories) && c.categories.length) {
-              // A saved run may list a category that no longer exists (e.g. the removed Code one).
-              const known = c.categories.filter((x) => (QUALITY_CATEGORIES as readonly string[]).includes(x));
-              if (known.length) setCategories(known);
-            }
-            if (Array.isArray(c?.longSizes) && c.longSizes.length) setLongSizes(c.longSizes);
-            if (c?.longItems) setLongItems(String(c.longItems));
-            if (c?.concurrency) setConcurrency(String(c.concurrency));
+        // Load lightweight summaries only; attach a live running job immediately, and fetch
+        // completed run details on demand when the user chooses a run to inspect.
+        const active = data.active;
+        const canAttach =
+          jobRef.current == null &&
+          loadingRunIdRef.current == null &&
+          !startLockRef.current &&
+          queueStartRef.current === 0 &&
+          queueRef.current?.status !== "running" &&
+          pollRef.current == null;
+        if (active && canAttach) {
+          setJobSync(active);
+          if (active.status === "running") {
+            applyRunningConfig(active);
+            startPolling(active.benchId);
+          } else {
+            setLabel("");
           }
-          // A finished run's label belongs to that run; a new run starts blank.
-          setLabel(current.status === "running" ? (c?.label ?? "") : "");
-          if (current.status === "running") startPolling(current.benchId);
-        } else {
-          setJob(null);
         }
       })
       .catch((err: Error) => {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey || historyReqSeqRef.current !== reqSeq || jobRef.current != null) return;
         if (isRunnerUnavailableError(err)) setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
         pollErrorRef.current = true;
         setError(err.message);
       })
       .finally(() => {
-        if (!cancelled) setLoadingLast(false);
+        if (historyInFlightSeqRef.current === reqSeq) historyInFlightSeqRef.current = null;
+        if (!cancelled && historyReqSeqRef.current === reqSeq) setLoadingLast(false);
       });
     return () => {
       cancelled = true;
+      if (historyInFlightSeqRef.current === reqSeq) historyInFlightSeqRef.current = null;
       stopPoll();
     };
-  }, [open, sparkId, benchPort, startPolling, stopPoll]);
+  }, [open, sparkId, benchPort, targetKey, applyHistory, applyRunningConfig, setJobSync, setLoadingRunIdSync, startPolling, stopPoll]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1869,31 +1958,42 @@ export function QualityBenchDialog({
   useEffect(() => {
     if (!isPage) return;
     const t = setInterval(() => {
-      if (pollRef.current != null || startLockRef.current || queueStartRef.current !== 0 || queueRef.current?.status === "running" || document.hidden) return;
-      void listQualityBench(sparkId, benchPort, scopeRef.current, "poll")
+      if (pollRef.current != null || startLockRef.current || queueStartRef.current !== 0 || queueRef.current?.status === "running" || historyInFlightSeqRef.current != null || document.hidden) return;
+      const reqSeq = ++historyReqSeqRef.current;
+      const reqScope = scopeRef.current;
+      const reqTargetKey = targetKey;
+      historyInFlightSeqRef.current = reqSeq;
+      void listQualityBench(sparkId, benchPort, reqScope, "poll")
         .then((data) => {
-          applyHistory(data.history);
+          if (!mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey || historyReqSeqRef.current !== reqSeq || scopeRef.current !== reqScope) return;
+          applyHistory(data.history, reqScope);
           setRunner(data.runner ?? null);
+          setLoadingLast(false);
           if (pollErrorRef.current && (!data.runner || (data.runner.connected && !data.runner.stale))) {
             pollErrorRef.current = false;
             setError(null);
           }
           if (data.active?.status === "running" && pollRef.current == null && !startLockRef.current && queueStartRef.current === 0 && queueRef.current?.status !== "running") {
-            setJob(data.active);
+            viewReqSeqRef.current += 1;
+            setLoadingRunIdSync(null);
+            setJobSync(data.active);
+            applyRunningConfig(data.active);
             setCompareId("");
             startPolling(data.active.benchId);
           }
         })
         .catch((err: Error) => {
+          if (!mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey || historyReqSeqRef.current !== reqSeq) return;
           if (isRunnerUnavailableError(err)) {
             setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
             pollErrorRef.current = true;
             setError(err.message);
           }
-        });
+        })
+        .finally(() => { if (historyInFlightSeqRef.current === reqSeq) historyInFlightSeqRef.current = null; });
     }, 5000);
     return () => clearInterval(t);
-  }, [isPage, sparkId, benchPort, startPolling]);
+  }, [isPage, sparkId, benchPort, targetKey, applyHistory, applyRunningConfig, setJobSync, setLoadingRunIdSync, startPolling]);
 
   const queueRunning = retryQueue?.status === "running";
   const retryCandidates = useMemo(() => (job?.status === "completed" && !currentIsRetry ? retryableRows(job) : []), [job, currentIsRetry]);
@@ -1926,12 +2026,12 @@ export function QualityBenchDialog({
       }
       const dupId = !started?.benchId || started.benchId === q.parentBenchId || cur.steps.some((s, i) => i !== index && s.benchId === started.benchId);
       if (dupId || !matchesQueueStepJob(started, q.sparkId, q.parentBenchId, step, false) || started.paused === true || started.error || (started.status !== "running" && started.status !== "completed")) {
-        if (!dupId && started?.benchId) { setJob(started); setCompareId(""); if (isPage) refreshHistory(); }
+        if (!dupId && started?.benchId) { setJobSync(started); setCompareId(""); if (isPage) refreshHistory(); }
         const msg = t("quality.retry.queueAmbiguous"); setError(msg); haltQueue("failed", msg, true);
         if (!dupId && started?.status === "running" && started.benchId) startPolling(started.benchId);
         return;
       }
-      setJob(started); setCompareId("");
+      setJobSync(started); setCompareId("");
       if (isPage) refreshHistory();
       if (runnerRef.current?.mode === "remote" && (!runnerRef.current.connected || runnerRef.current.stale)) {
         haltQueue("failed", t("quality.retry.queueStoppedRunner"), false);
@@ -1955,7 +2055,7 @@ export function QualityBenchDialog({
       }
     } finally { if (queueStartRef.current === startToken) { queueStartRef.current = 0; if (mountedRef.current) setStarting(false); } }
     if (nextIndex !== null) void launchQueueStep(queueId, nextIndex);
-  }, [haltQueue, isPage, refreshHistory, setQueueSync, startPolling, t]);
+  }, [haltQueue, isPage, refreshHistory, setJobSync, setQueueSync, startPolling, t]);
 
   onPollErrorRef.current = (benchId, runnerDown, pollQueueId) => {
     const q = queueRef.current, step = q?.steps[q.currentIndex];
@@ -1994,6 +2094,8 @@ export function QualityBenchDialog({
     const steps = buildRecommendedSteps(job, groups, benchPort, modelId, labelText);
     if (!validateRecommendedSteps(job, steps)) { setError(t("quality.retry.queueAmbiguous")); return; }
     stopPoll();
+    viewReqSeqRef.current += 1;
+    setLoadingRunIdSync(null);
     const queueId = ++queueTokenRef.current;
     queueParentRef.current = job; setRetryReviewJobId(null);
     setQueueSync(createRetryQueue(queueId, sparkId, targetKey, job.benchId, steps));
@@ -2007,10 +2109,12 @@ export function QualityBenchDialog({
     const assisted = bounded && retryAssisted && !verify;
     const req = buildRetryRequest(job, selectedIds, bounded, benchPort, modelId, labelText, assisted, assisted && retryRequireCalc, verify);
     if (!req.retryItemIds?.length) return;
+    viewReqSeqRef.current += 1;
+    setLoadingRunIdSync(null);
     startLockRef.current = true; setStarting(true); setError(null);
     try {
       const started = await startQualityBench(sparkId, req);
-      setRetryReviewJobId(null); setJob(started); setCompareId(""); startPolling(started.benchId);
+      setRetryReviewJobId(null); setJobSync(started); setCompareId(""); startPolling(started.benchId);
       if (isPage) refreshHistory();
     } catch (err: unknown) { setError(err instanceof Error ? err.message : String(err)); }
     finally { startLockRef.current = false; setStarting(false); }
@@ -2025,11 +2129,13 @@ export function QualityBenchDialog({
     }
     const conc = Math.min(QUALITY_MAX_CONCURRENCY, Math.max(1, parseInt(concurrency, 10) || 1));
     const items = Math.min(QUALITY_MAX_LONG_ITEMS, Math.max(1, parseInt(longItems, 10) || 1));
+    viewReqSeqRef.current += 1;
+    setLoadingRunIdSync(null);
     startLockRef.current = true;
     setStarting(true);
     setError(null);
     queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null);
-    setJob(null);
+    setJobSync(null);
     setCompareId("");
     try {
       const started = await startQualityBench(sparkId, {
@@ -2044,7 +2150,7 @@ export function QualityBenchDialog({
         modelId: modelId || undefined,
         ...(remoteTarget ? { host: remoteTarget.host, tls: remoteTarget.tls } : {}),
       });
-      setJob(started);
+      setJobSync(started);
       startPolling(started.benchId);
       if (isPage) refreshHistory();
     } catch (err: unknown) {
@@ -2060,7 +2166,7 @@ export function QualityBenchDialog({
     haltQueue("stopped", t("quality.retry.queueStoppedCancelled"));
     try {
       const j = await cancelQualityBench(sparkId, job.benchId);
-      setJob(j);
+      setJobSync(j);
       startPolling(job.benchId);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
@@ -2072,21 +2178,23 @@ export function QualityBenchDialog({
     if (!job.paused) haltQueue("stopped", t("quality.retry.queueStoppedPaused"));
     try {
       const j = job.paused ? await resumeQualityBench(sparkId, job.benchId) : await pauseQualityBench(sparkId, job.benchId);
-      setJob(j);
+      setJobSync(j);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   /** Relaunch a finished run from its saved rows; the server answers with the live job. */
-  const handleResumeRun = async () => {
-    if (!job || job.status === "running" || !job.resumable || startLockRef.current) return;
+  const handleResumeRun = async (target: QualityBenchJob | null = job) => {
+    if (!target || target.status === "running" || !target.resumable || startLockRef.current) return;
+    viewReqSeqRef.current += 1;
+    setLoadingRunIdSync(null);
     startLockRef.current = true;
     setStarting(true);
     setError(null);
     try {
-      const started = await resumeQualityBench(sparkId, job.benchId);
-      setJob(started);
+      const started = await resumeQualityBench(sparkId, target.benchId);
+      setJobSync(started);
       setCompareId("");
       startPolling(started.benchId);
       if (isPage) refreshHistory();
@@ -2101,8 +2209,10 @@ export function QualityBenchDialog({
   const handleNewRun = () => {
     if (queueRef.current?.status === "running") return;
     stopPoll();
+    viewReqSeqRef.current += 1;
+    setLoadingRunIdSync(null);
     queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null);
-    setJob(null);
+    setJobSync(null);
     setError(null);
     setCompareId("");
   };
@@ -2114,15 +2224,21 @@ export function QualityBenchDialog({
       : t("quality.clearOnePortTitle", { port: historyScope });
 
   const handleClear = async () => {
-    if (!job || job.status === "running") return;
+    if (isRunning || starting || queueRunning) return;
+    viewReqSeqRef.current += 1;
+    setLoadingRunIdSync(null);
     setError(null);
     try {
       await clearQualityBenchHistory(sparkId, historyScope === "all" ? undefined : historyScope);
       stopPoll();
-      setJob(null);
+      setJobSync(null);
       setCompareId("");
-      if (historyScope === "all") setHistory([]);
-      else refreshHistory();
+      if (historyScope === "all") {
+        setHistory([]);
+        setSeenPorts([]);
+      } else {
+        refreshHistory();
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -2134,9 +2250,15 @@ export function QualityBenchDialog({
     setError(null);
     try {
       await deleteQualityBenchRun(sparkId, id);
-      if (job?.benchId === id) {
+      if (loadingRunIdRef.current === id) {
+        viewReqSeqRef.current += 1;
+        setLoadingRunIdSync(null);
+      }
+      if (jobRef.current?.benchId === id) {
         stopPoll();
-        setJob(null);
+        setJobSync(null);
+        setCompareId("");
+      } else if (compareId === id) {
         setCompareId("");
       }
       refreshHistory();
@@ -2145,25 +2267,39 @@ export function QualityBenchDialog({
     }
   };
 
-  // History rows are summaries; fetch the full run (per-item rows) before showing it.
-  const handleView = (id: string) => {
-    if (isRunning || queueRef.current?.status === "running") return;
-    setRetryReviewJobId(null);
-    setError(null);
+  // History rows are summaries; fetch the full run (per-item rows) on demand, ignoring superseded requests.
+  const handleView = useCallback((id: string) => {
+    if (jobRef.current?.status === "running" || startLockRef.current || queueStartRef.current !== 0 || queueRef.current?.status === "running") return;
+    if (loadingRunIdRef.current === id || (jobRef.current?.benchId === id && loadingRunIdRef.current == null)) return;
+    const seq = ++viewReqSeqRef.current, reqTargetKey = liveCtxRef.current.targetKey;
+    setLoadingRunIdSync(id); setRetryReviewJobId(null); setError(null);
     void getQualityBench(sparkId, id)
       .then((j) => {
-        stopPoll();
-        setJob(j);
-        setCompareId("");
+        if (viewReqSeqRef.current !== seq || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey) return;
+        setLoadingRunIdSync(null);
+        if (pollErrorRef.current) { pollErrorRef.current = false; setError(null); }
+        setJobSync(j); setCompareId("");
+        if (j.status === "running") { applyRunningConfig(j); startPolling(j.benchId); }
+        else stopPoll();
       })
-      .catch((err: Error) => setError(err.message));
-  };
+      .catch((err: Error) => {
+        if (viewReqSeqRef.current !== seq || !mountedRef.current || !liveCtxRef.current.open || liveCtxRef.current.targetKey !== reqTargetKey) return;
+        setLoadingRunIdSync(null);
+        if (isRunnerUnavailableError(err)) setRunner((prev) => markRunnerDisconnected(prev, sparkId, err.message));
+        setError(err.message);
+      });
+  }, [sparkId, applyRunningConfig, setJobSync, setLoadingRunIdSync, startPolling, stopPoll]);
+
+  const latestRun = useMemo(
+    () => pickLatestQualityRun(history, historyScope === "all" ? benchPort : historyScope),
+    [history, historyScope, benchPort]
+  );
 
   if (!mounted) return null;
 
   const progressPct =
     job && job.progress.total > 0 ? Math.round((job.progress.done / job.progress.total) * 100) : 0;
-  const showConfig = (isPage || !job) && !loadingLast;
+  const showConfig = isPage || !job;
   const showResults = job && job.status !== "running";
   const scopePorts = [...new Set([...seenPorts, benchPort, ...(historyScope === "all" ? [] : [historyScope])])].sort((a, b) => a - b);
   const compareChoices = history.filter((h) => h.benchId !== job?.benchId && !isRetryJob(h));
@@ -2608,22 +2744,58 @@ export function QualityBenchDialog({
     <RetryQueueBanner queue={retryQueue} activeBenchId={job?.benchId ?? null} canViewStep={!isRunning && !starting && !queueRunning} onStopRemaining={handleStopRemainingQueue} onDismiss={() => { queueTokenRef.current += 1; queueParentRef.current = null; setQueueSync(null); }} onViewStep={handleView} />
   ) : null;
 
+  const historyScopeControl = (
+    <label className="q-pick">
+      <span>{t("quality.show")}</span>
+      <select value={String(historyScope)} onChange={(e) => handleHistoryScopeChange(e.target.value === "all" ? "all" : Number(e.target.value))} aria-label={t("quality.historyScope")}>
+        <option value="all">{t("quality.allPorts")}</option>
+        {scopePorts.map((p) => (
+          <option key={p} value={p}>{t("quality.port", { port: p })}{p === benchPort ? " (selected)" : ""}</option>
+        ))}
+      </select>
+    </label>
+  );
+
+  const latestRunBar = latestRun ? (
+    <div className="q-latest" role="region" aria-label={t("dialog.results")}>
+      <div className="q-latest__info">
+        <span className={`bench-status-pill bench-status-pill--${latestRun.status}`}>{statusLabel(latestRun.status)}</span>
+        <ProfileBadge job={latestRun} />
+        <AssistedRetryBadges job={latestRun} />
+        <span id={latestSummaryId} className="q-latest__summary">{runLabel(latestRun, t)}</span>
+      </div>
+      <div className="q-latest__actions">
+        {latestRun.resumable && (
+          <button type="button" className="btn btn--sm btn--primary" disabled={starting || isRunning || queueRunning} onClick={() => void handleResumeRun(latestRun)} title={t("quality.resumeRunTitle")}>
+            {starting ? t("quality.starting") : t("quality.resumeSaved", { count: latestRun.progress.done })}
+          </button>
+        )}
+        <button type="button" className={`btn btn--sm${latestRun.resumable ? "" : " btn--primary"}`} disabled={isRunning || starting || queueRunning || loadingRunId === latestRun.benchId} aria-busy={loadingRunId === latestRun.benchId || undefined} aria-describedby={latestSummaryId} onClick={() => handleView(latestRun.benchId)}>
+          {t("history.view")}
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   if (isPage) {
     return (
       <PageLayout
         stacked
-        config={
-          <>
-            {loadingLast && !job && <p className="bench-sheet__hint">{t("dialog.loadingLast")}</p>}
-            {configNode}
-          </>
-        }
+        config={configNode}
         runBar={null}
       >
         {runnerNotice}
         {error && <p className="bench-sheet__error">{error}</p>}
         {queueNotice}
+        {loadingLast && !job && history.length === 0 && (
+          <p className="bench-sheet__hint" role="status" aria-live="polite">{t("dialog.loadingLast")}</p>
+        )}
         {isRunning && <PageCard title={t("dialog.progress")}>{progressNode}</PageCard>}
+        {loadingRunId && !showResults && (
+          <PageCard title={t("dialog.results")}>
+            <p className="bench-sheet__hint" role="status" aria-live="polite">{t("dialog.loadingLast")}</p>
+          </PageCard>
+        )}
         {showResults && (
           <PageCard
             title={t("dialog.results")}
@@ -2643,10 +2815,13 @@ export function QualityBenchDialog({
               </>
             }
           >
+            {loadingRunId && (
+              <p className="bench-sheet__hint" role="status" aria-live="polite">{t("dialog.loadingLast")}</p>
+            )}
             {resultsNode}
           </PageCard>
         )}
-        {!job && !loadingLast && (
+        {!job && !loadingLast && !loadingRunId && !error && history.length === 0 && historyScope === "all" && (
           <PageEmpty title={t("dialog.noRuns")}>
             {t("quality.emptyBody")}
           </PageEmpty>
@@ -2655,34 +2830,35 @@ export function QualityBenchDialog({
           <PageCard
             title={t("dialog.history", { count: history.length })}
             tools={
-              <label className="q-pick">
-                <span>{t("quality.show")}</span>
-                <select
-                  value={String(historyScope)}
-                  onChange={(e) => setHistoryScope(e.target.value === "all" ? "all" : Number(e.target.value))}
-                  aria-label={t("quality.historyScope")}
-                >
-                  <option value="all">{t("quality.allPorts")}</option>
-                  {scopePorts.map((p) => (
-                    <option key={p} value={p}>
-                      {t("quality.port", { port: p })}
-                      {p === benchPort ? " (selected)" : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <>
+                {historyScopeControl}
+                {!showResults && !isRunning && history.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--ghost"
+                    onClick={() => void handleClear()}
+                    title={clearTitle}
+                  >
+                    {clearLabel}
+                  </button>
+                )}
+              </>
             }
           >
-            <HistoryTable
-              rows={history.map((entry) => qualityHistoryRow(entry, historyLabels))}
-              activeId={job?.benchId ?? null}
-              labelHeader={t("quality.label")}
-              onView={handleView}
-              onCompare={showResults && hasItems && !currentIsRetry ? setCompareId : undefined}
-              compareId={compareId}
-              onDelete={(id) => void handleDelete(id)}
-              busy={isRunning || starting || queueRunning}
-            />
+            {!job && latestRunBar}
+            {history.length > 0 && (
+              <HistoryTable
+                rows={history.map((entry) => qualityHistoryRow(entry, historyLabels))}
+                activeId={job?.benchId ?? null}
+                loadingId={loadingRunId}
+                labelHeader={t("quality.label")}
+                onView={handleView}
+                onCompare={showResults && hasItems && !currentIsRetry ? setCompareId : undefined}
+                compareId={compareId}
+                onDelete={(id) => void handleDelete(id)}
+                busy={isRunning || starting || queueRunning}
+              />
+            )}
           </PageCard>
         )}
       </PageLayout>
@@ -2719,15 +2895,44 @@ export function QualityBenchDialog({
         </header>
 
         <div className="bench-sheet__body">
-          {loadingLast && !job && <p className="bench-sheet__hint">{t("dialog.loadingLast")}</p>}
-
-          {configNode}
-
           {runnerNotice}
 
           {error && <p className="bench-sheet__error">{error}</p>}
 
           {queueNotice}
+
+          {loadingLast && !job && history.length === 0 && (
+            <p className="bench-sheet__hint" role="status" aria-live="polite">{t("dialog.loadingLast")}</p>
+          )}
+
+          {loadingRunId && (
+            <p className="bench-sheet__hint" role="status" aria-live="polite">{t("dialog.loadingLast")}</p>
+          )}
+
+          {!job && (history.length > 0 || historyScope !== "all") && (
+            <section className="q-saved" aria-label={t("dialog.history", { count: history.length })}>
+              <div className="q-saved__head">
+                <span className="eyebrow">{t("dialog.history", { count: history.length })}</span>
+                <div className="q-saved__tools">
+                  {historyScopeControl}
+                  {history.length > 0 && (
+                    <button type="button" className="btn btn--sm btn--ghost" disabled={starting || isRunning || queueRunning} onClick={() => void handleClear()} title={clearTitle}>
+                      {clearLabel}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {latestRunBar}
+              {history.length > 1 && (
+                <details className="q-saved__all">
+                  <summary className="q-saved__summary">{t("dialog.history", { count: history.length })}</summary>
+                  <HistoryTable rows={history.map((entry) => qualityHistoryRow(entry, historyLabels))} activeId={null} loadingId={loadingRunId} labelHeader={t("quality.label")} onView={handleView} onDelete={(id) => void handleDelete(id)} busy={isRunning || starting || queueRunning} />
+                </details>
+              )}
+            </section>
+          )}
+
+          {configNode}
 
           {progressNode}
 
