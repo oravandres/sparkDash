@@ -167,7 +167,7 @@ test("Blade routes sparky benches to Sparky runner, enforces conflict/offline be
       overallPct: 50, categories: {}, skippedLongSizes: [],
       items: [
         { id: "tok-fixed-11", category: "tokenizer", ok: false, finishReason: "stop", error: null },
-        { id: "tok-fixed-12", category: "tokenizer", ok: true, finishReason: "stop", error: null },
+        { id: "tok-fixed-12", category: "tokenizer", ok: true, finishReason: "stop", error: null, response: "ok ".repeat(600) },
       ],
     },
     engine: { record: { backend: "ds41-fast", modelId: DS41_PRIMARY, contextLength: 1048576 }, capabilities: null, modelsReachable: true, probedAt: 1000 },
@@ -247,7 +247,12 @@ test("Blade routes sparky benches to Sparky runner, enforces conflict/offline be
   assert.equal(offlineList.headers.get("cache-control"), "no-store");
   assert.equal(offlineList.json.runner?.connected, false);
   assert.equal(offlineList.json.active?.benchId, benchId);
-  assert.equal((await req(`/api/sparks/sparky/llm/quality-bench/${benchId}`)).status, 503);
+  const offlineDetail = await fetch(`${base}/api/sparks/sparky/llm/quality-bench/${benchId}`, {
+    headers: { "Accept-Encoding": "gzip" },
+  });
+  await offlineDetail.text();
+  assert.equal(offlineDetail.status, 503);
+  assert.equal(offlineDetail.headers.get("content-encoding"), null);
 
   // 5. Restart Blade WHILE relay is still down: empty fresh restart MUST report 503 (never healthy 200)
   blade.child.kill("SIGTERM");
@@ -275,6 +280,17 @@ test("Blade routes sparky benches to Sparky runner, enforces conflict/offline be
   assert.equal(full.json.last.benchId, benchId);
   assert.equal(finished.results.fidelity?.sideFile, true);
   assert.equal(llm.authHeaders.length, 0);
+  const [remoteId, remoteGz] = await Promise.all([
+    fetch(`${base}/api/sparks/sparky/llm/quality-bench/sparky-prior-1`, { headers: { "Accept-Encoding": "identity" } }),
+    fetch(`${base}/api/sparks/sparky/llm/quality-bench/sparky-prior-1`, { headers: { "Accept-Encoding": "gzip" } }),
+  ]);
+  const [remoteIdText, remoteGzText] = await Promise.all([remoteId.text(), remoteGz.text()]);
+  assert.equal(remoteId.status, 200);
+  assert.equal(remoteId.headers.get("content-encoding"), null);
+  assert.equal(remoteGz.status, 200);
+  assert.equal(remoteGz.headers.get("content-encoding"), "gzip");
+  assert.ok((remoteGz.headers.get("vary") || "").toLowerCase().includes("accept-encoding"));
+  assert.equal(remoteGzText, remoteIdText);
 
   // 7. Cross-unit (both directions) & same-unit Fidelity compare, fleet merge, reference pin
   const sparkySideRes = await new Promise((resolve, reject) => {

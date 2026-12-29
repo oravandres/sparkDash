@@ -11,6 +11,7 @@ import { fileURLToPath } from "url";
 import { SparkRegistry } from "./sparks/SparkRegistry.js";
 import { resolveFrontendDir, FRONTEND_MISSING_MESSAGE } from "./frontendDir.js";
 import { createFrontendStaticMiddleware } from "./staticAssets.js";
+import { createJsonGzipMiddleware } from "./gzipJson.js";
 import { SparkMonitor } from "./sparks/SparkMonitor.js";
 import { LlmProbe } from "./collectors/LlmProbe.js";
 import { detectLlmMovedToWorker, reconcileMovedEngineHints } from "./sparks/LlmMovedToWorker.js";
@@ -2244,7 +2245,9 @@ app.post("/api/sparks/:id/llm/quality-bench", async (req, res) => {
   }
 });
 
-app.get("/api/sparks/:id/llm/quality-bench", async (req, res) => {
+const gzipQualityJson = createJsonGzipMiddleware();
+
+app.get("/api/sparks/:id/llm/quality-bench", gzipQualityJson, async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   const portRaw = req.query.port;
@@ -2312,7 +2315,7 @@ app.delete("/api/sparks/:id/llm/quality-bench/history/:benchId", async (req, res
   res.json({ success: true });
 });
 
-app.get("/api/sparks/:id/llm/quality-bench/:benchId", async (req, res) => {
+app.get("/api/sparks/:id/llm/quality-bench/:benchId", gzipQualityJson, async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   if (remoteBench.handles(spark.id)) return sendRemote(res, await remoteBench.qualityGet(req.params.benchId));
@@ -2328,7 +2331,7 @@ app.get("/api/sparks/:id/llm/quality-bench/:benchId", async (req, res) => {
  * route's run is the test (A). Paired ΔNLL with a document bootstrap interval, top-1 agreement,
  * tail loss and the truncated-support divergence, per document and overall.
  */
-app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", async (req, res) => {
+app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", gzipQualityJson, async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   const withId = typeof req.query.with === "string" ? req.query.with : "";
@@ -2362,7 +2365,7 @@ app.get("/api/sparks/:id/llm/quality-bench/:benchId/fidelity-compare", async (re
  * WP4: every unit's saved quality runs (summaries, newest first) with the unit's name, and the
  * pinned reference run per model family. The dialog offers these as cross-unit compare targets.
  */
-app.get("/api/quality-bench/runs", async (req, res) => {
+app.get("/api/quality-bench/runs", gzipQualityJson, async (req, res) => {
   const names = new Map(registry.publicSparks.map((s) => [s.id, s.name || s.id]));
   const localRuns = qualityBenchManager
     .getFleetSummaries()
