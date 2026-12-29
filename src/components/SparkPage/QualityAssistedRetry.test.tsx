@@ -27,6 +27,11 @@ const defaults: QualityBenchDefaults = {
 const ALL_300_IDS = [...MMLU_PRO_SUITE_V2_IDS];
 const LOCAL_FIVE = ["mmlupro-06348", "mmlupro-08617", "mmlupro-09987", "mmlupro-06355", "mmlupro-11168"];
 const btn = (root: ParentNode, text: string) => [...root.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement;
+const openLatest = async (root: ParentNode) => { await act(async () => (root.querySelector(".q-latest button.btn--primary") as HTMLButtonElement).click()); await flush(); };
+const openHistoryRow = async (root: ParentNode, index = 0) => {
+  const rowBtn = root.querySelectorAll(".bp-table tbody tr")[index]?.querySelector("button") as HTMLButtonElement;
+  await act(async () => rowBtn.click()); await flush();
+};
 const makeRow = (id: string, category: QualityCategory, extra: Partial<QualityItemResult> = {}): QualityItemResult => ({
   id, category, ok: true, excerpt: "ok", hash: `h-${id}`, finishReason: "stop", completionTokens: 20, promptTokens: 40, durationMs: 50, error: null, detail: "parsed A", ...extra,
 });
@@ -85,9 +90,11 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
   it("keeps assisted retry opt-in & gated to bounded MMLU-Pro on ds41-fast >=64k, clears on switch, and shows local annotations", async () => {
     const parent = suiteV2ParentJob();
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
     vi.mocked(startQualityBench).mockResolvedValue({ ...assistedRetryJob(parent), status: "running" });
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
     await flush();
+    await openLatest(container);
     expect(container.textContent).toContain("Flagged for review · The question asks for a single count of positive roots");
     expect(container.textContent).toContain("Local review note · Actual vs possible positive roots (Descartes) · High confidence");
     expect(container.textContent).toContain("Local review note · Ambiguous anatomy reference/distractors · Unconfirmed");
@@ -114,8 +121,10 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
 
     const v1 = suiteV2ParentJob(1);
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: v1, history: [v1], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(v1);
     const lowCtx = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={32768} engine="ds41-fast" />);
     await flush();
+    await openLatest(lowCtx.container);
     expect(lowCtx.container.textContent).not.toContain("Local review note");
     await act(async () => btn(lowCtx.container, "Retry failed items").click());
     expect((lowCtx.container.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement).disabled).toBe(true);
@@ -134,9 +143,9 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
     expect(qualityHistoryRow(legacy).detail).not.toContain("Assisted diagnostic");
 
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: assisted, history: [assisted, parent], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === assisted.benchId ? assisted : parent));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-    await flush(); await flush();
+    await flush(); await openHistoryRow(container, 0); await flush();
     for (const s of ["Assisted diagnostic", "Diagnostic assisted MMLU-Pro retry", "Calculations32 items", "Carried notes2/3", "2 calculations", "1 calculation · carried prior notes", "Used the direct answer reserve (4096 tokens) · carried prior notes", "Local review note · Multiple true choices"]) {
       expect(container.textContent).toContain(s);
     }
@@ -173,9 +182,9 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
     expect(summarizeRetryComparison(diagJob, parent)).toMatchObject({ calculations: 5, itemsWithCalculations: 3 });
 
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: diagJob, history: [diagJob, parent], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === diagJob.benchId ? diagJob : parent));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-    await flush(); await flush();
+    await flush(); await openHistoryRow(container, 0); await flush();
     const panel = container.querySelector(".q-retry") as HTMLElement;
     const rowText = (id: string) => [...panel.querySelectorAll(".q-retry__list tbody tr")].find((tr) => tr.querySelector("td")?.textContent === id)?.textContent ?? "";
     expect(panel.textContent).toContain("Calculations53 items");
@@ -211,9 +220,11 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
     expect(buildRetryRequest(parent, ["mmlupro-06348"], true, 18000, "DS41", "", true, true)).toMatchObject({ assistedRetry: true, requireCalculator: true });
 
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
     vi.mocked(startQualityBench).mockResolvedValue({ ...assistedRetryJob(parent), status: "running" });
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
     await flush();
+    await openLatest(container);
     await act(async () => btn(container, "Retry failed items").click());
     const panel = container.querySelector(".q-retry") as HTMLElement;
     const assistToggle = () => panel.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement;
@@ -272,9 +283,9 @@ describe("Assisted MMLU-Pro retry contract & local review annotations", () => {
     expect(summarizeRetryComparison(reqJob, parent)).toMatchObject({ recovered: 1, stillMissed: 3, cutoffs: 1, errors: 1, calculatorUnmet: 2 });
 
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: reqJob, history: [reqJob, optAssisted, parent], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === reqJob.benchId ? reqJob : parent));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-    await flush(); await flush();
+    await flush(); await openHistoryRow(container, 0); await flush();
     const panel = container.querySelector(".q-retry") as HTMLElement;
     const rowText = (id: string) => [...panel.querySelectorAll(".q-retry__list tbody tr")].find((tr) => tr.querySelector("td")?.textContent === id)?.textContent ?? "";
     expect([panel.textContent?.includes("Calculator required"), panel.textContent?.includes("Skipped calculator2"), container.textContent?.includes("optional calculator")]).toEqual([true, true, true]);
@@ -347,9 +358,11 @@ describe("Verify reasoning diagnostic MMLU-Pro retry", () => {
   it("gates verifyReasoning to bounded MMLU-Pro, keeps it mutually exclusive with assisted/calc, and clears stale state", async () => {
     const parent = parentJob();
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
     vi.mocked(startQualityBench).mockResolvedValue({ ...verifyJob(parent), status: "running" });
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
     await flush();
+    await openLatest(container);
     await act(async () => btn(container, "Retry failed items").click());
     const panel = container.querySelector(".q-retry") as HTMLElement;
     const assistToggle = () => panel.querySelector('input[data-testid="assisted-retry-toggle"]') as HTMLInputElement;
@@ -400,6 +413,7 @@ describe("Verify reasoning diagnostic MMLU-Pro retry", () => {
     // Low context (<64k) keeps toggle disabled.
     const lowCtx = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={32768} engine="ds41-fast" />);
     await flush();
+    await openLatest(lowCtx.container);
     await act(async () => btn(lowCtx.container, "Retry failed items").click());
     expect((lowCtx.container.querySelector('input[data-testid="verify-reasoning-toggle"]') as HTMLInputElement).disabled).toBe(true);
     await act(async () => lowCtx.root.unmount());
@@ -417,9 +431,9 @@ describe("Verify reasoning diagnostic MMLU-Pro retry", () => {
     expect(qualityHistoryRow(customLabeled).detail).toContain("Verify reasoning");
 
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: verified, history: [verified, parent], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(parent);
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === verified.benchId ? verified : parent));
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-    await flush(); await flush();
+    await flush(); await openHistoryRow(container, 0); await flush();
     expect(container.textContent).toContain("Verify reasoning");
     expect(container.textContent).toContain("Diagnostic bounded MMLU-Pro retry with reasoning verification prompt");
     expect(container.textContent).not.toContain("Assisted diagnostic");
@@ -467,15 +481,19 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
     const sibSummary: QualityBenchJob = { ...jobFromReq(parent, "b-sib-verify", { categories: ["mmlupro"], boundedThinking: true, retryOf: parent.benchId, retryItemIds: ["mmlupro-00353", "mmlupro-00079"], verifyReasoning: true }, "completed"), results: { overallPct: null, skippedLongSizes: [], itemCount: 2, categories: {} } };
     const sibDetail: QualityBenchJob = { ...sibSummary, results: { overallPct: null, skippedLongSizes: [], itemCount: 2, categories: {}, items: [makeRow("mmlupro-00353", "mmlupro", { ok: true }), makeRow("mmlupro-00079", "mmlupro", { ok: true, error: "err" })] } };
     const ignored = [{ ...sibSummary, benchId: "b-sib-fail", status: "failed" as const }, { ...sibSummary, benchId: "b-sib-other", config: { ...sibSummary.config, retryOf: "b-other" } }, { ...sibSummary, benchId: "b-sib-v1", config: { ...sibSummary.config, suiteVersion: 1 } }];
-    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [sibSummary, ...ignored, parent], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(sibDetail);
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: null, history: [sibSummary, ...ignored, parent], defaults });
+    vi.mocked(getQualityBench).mockImplementation(async (_s, id) => (id === parent.benchId ? parent : sibDetail));
 
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
     await flush();
+    await openLatest(container);
+    vi.mocked(listQualityBench).mockClear();
+    vi.mocked(getQualityBench).mockClear();
     await act(async () => btn(container, "Retry failed items").click());
-    expect([(container.querySelector('input[data-testid="verify-reasoning-toggle"]') as HTMLInputElement).checked, vi.mocked(getQualityBench).mock.calls.length]).toEqual([false, 0]);
+    expect([(container.querySelector('input[data-testid="verify-reasoning-toggle"]') as HTMLInputElement).checked, vi.mocked(listQualityBench).mock.calls.length, vi.mocked(getQualityBench).mock.calls.length]).toEqual([false, 0, 0]);
     await act(async () => btn(container, "Recommended retries").click());
     await flush(); await flush();
+    expect(vi.mocked(listQualityBench).mock.calls).toEqual([["s1", 18000, "all", "poll"]]);
     expect([vi.mocked(getQualityBench).mock.calls.length, vi.mocked(getQualityBench).mock.calls[0]]).toEqual([1, ["s1", "b-sib-verify"]]);
     const panel = container.querySelector(".q-retry") as HTMLElement;
     const rowText = (id: string) => [...panel.querySelectorAll("tbody tr")].find((tr) => tr.querySelector("td")?.textContent === id)?.textContent ?? "";
@@ -495,9 +513,10 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
 
     vi.mocked(retryHint).mockClear();
     for (const cfg of [{ job: recParentJob(1), engine: "ds41-fast", ctx: 1048576, remote: null }, { job: parent, engine: "vllm", ctx: 1048576, remote: null }, { job: parent, engine: "ds41-fast", ctx: 32768, remote: null }, { job: parent, engine: "ds41-fast", ctx: 1048576, remote: { host: "10.0.0.9", port: 18000, tls: false } }]) {
-      vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: cfg.job, history: [cfg.job], defaults });
+      vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: null, history: [cfg.job], defaults });
+      vi.mocked(getQualityBench).mockResolvedValue(cfg.job);
       const r = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={cfg.ctx} engine={cfg.engine} remoteTarget={cfg.remote} />);
-      await flush(); await act(async () => btn(r.container, "Retry failed items").click());
+      await flush(); await openLatest(r.container); await act(async () => btn(r.container, "Retry failed items").click());
       expect(btn(r.container, "Recommended retries")).toBeUndefined();
       await act(async () => r.root.unmount());
     }
@@ -514,14 +533,16 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
 
     const defer = <T,>() => { let resolve!: (v: T) => void, reject!: (e: Error) => void; const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
     const d1 = defer<Awaited<ReturnType<typeof listQualityBench>>>(), d2 = defer<Awaited<ReturnType<typeof listQualityBench>>>(), d3 = defer<Awaited<ReturnType<typeof listQualityBench>>>();
-    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults })
-      .mockResolvedValueOnce({ active: null, last: parent, history: [parent], defaults })
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: null, history: [parent], defaults })
+      .mockResolvedValueOnce({ active: null, last: null, history: [parent], defaults })
       .mockImplementationOnce(() => d1.promise);
+    vi.mocked(getQualityBench).mockResolvedValue(parent);
     const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-    await flush(); await act(async () => btn(container, "Retry failed items").click());
+    await flush(); await openLatest(container); await act(async () => btn(container, "Retry failed items").click());
     await act(async () => btn(container, "Recommended retries").click());
     expect([btn(container, "Run recommended retries").disabled, container.textContent?.includes("Checking earlier retries")]).toEqual([true, true]);
-    d1.resolve({ active: null, last: parent, history: [parent], defaults });
+    expect(vi.mocked(listQualityBench).mock.calls[1]).toEqual(["s1", 18000, "all", "poll"]);
+    d1.resolve({ active: null, last: null, history: [parent], defaults });
     await flush(); await flush();
     expect(btn(container, "Run recommended retries").disabled).toBe(false);
 
@@ -555,10 +576,45 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
     await act(async () => btn(container, "Switch to Manual").click());
     expect(container.querySelector('input[data-testid="verify-reasoning-toggle"]')).toBeTruthy();
 
-    vi.mocked(listQualityBench).mockResolvedValueOnce({ active: null, last: parent, history: [parent], defaults, runner: { mode: "remote", id: "sparky", connected: false, stale: true, error: "offline", lastSyncAt: 1 } });
+    vi.mocked(listQualityBench).mockResolvedValueOnce({ active: null, last: null, history: [parent], defaults, runner: { mode: "remote", id: "sparky", connected: false, stale: true, error: "offline", lastSyncAt: 1 } });
     await act(async () => btn(container, "Recommended retries").click()); await flush(); await flush();
     expect([container.textContent?.includes("Remote runner is disconnected or refreshing history"), btn(container, "Run recommended retries").disabled, container.querySelector('input[data-testid="rec-history-opt-in"]')]).toEqual([true, true, null]);
+
+    // Reconnect on Recheck refreshes poll view & clears panel remoteBlocked without mutating parent runner.
+    vi.mocked(listQualityBench).mockResolvedValueOnce({ active: null, last: null, history: [parent], defaults, runner: { mode: "remote", id: "sparky", connected: true, stale: false, error: null, lastSyncAt: 2 } });
+    await act(async () => btn(container, "Recheck history").click()); await flush(); await flush();
+    expect(vi.mocked(listQualityBench).mock.calls.at(-1)).toEqual(["s1", 18000, "all", "poll"]);
+    expect([btn(container, "Run recommended retries").disabled, container.textContent?.includes("Remote runner is disconnected or refreshing history")]).toEqual([false, false]);
+
+    // 503 RUNNER_UNAVAILABLE on poll view blocks without opt-in; stale earlier check cannot overwrite a newer check.
+    const dLate = defer<Awaited<ReturnType<typeof listQualityBench>>>();
+    const err503 = Object.assign(new Error("Runner unavailable"), { status: 503, code: "RUNNER_UNAVAILABLE" });
+    await act(async () => btn(container, "Manual").click());
+    vi.mocked(listQualityBench).mockImplementationOnce(() => dLate.promise).mockRejectedValueOnce(err503);
+    await act(async () => btn(container, "Recommended retries").click());
+    await act(async () => btn(container, "Manual").click());
+    await act(async () => btn(container, "Recommended retries").click());
+    await flush(); await flush();
+    dLate.resolve({ active: null, last: null, history: [parent], defaults, runner: { mode: "remote", id: "sparky", connected: true, stale: false, error: null, lastSyncAt: 3 } });
+    await flush(); await flush();
+    expect([btn(container, "Run recommended retries").disabled, container.querySelector('input[data-testid="rec-history-opt-in"]'), container.textContent?.includes("Remote runner is disconnected or refreshing history")]).toEqual([true, null, true]);
     await act(async () => root.unmount());
+
+    // Parent polling stays authoritative: a stale recovery result cannot overwrite a newer parent runner disconnect.
+    vi.useFakeTimers();
+    try {
+      const dRec = defer<Awaited<ReturnType<typeof listQualityBench>>>(), okRunner = { mode: "remote" as const, id: "sparky", connected: true, stale: false, error: null, lastSyncAt: 10 };
+      vi.mocked(listQualityBench).mockReset().mockResolvedValueOnce({ active: null, last: null, history: [parent], defaults, runner: okRunner }).mockImplementationOnce(() => dRec.promise).mockRejectedValueOnce(err503);
+      vi.mocked(getQualityBench).mockReset().mockResolvedValue(parent);
+      const auth = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
+      await flush(); await openLatest(auth.container);
+      await act(async () => btn(auth.container, "Retry failed items").click()); await act(async () => btn(auth.container, "Recommended retries").click());
+      await tickPoll(5000);
+      expect(auth.container.querySelector('[role="alert"]')?.textContent).toContain("Runner sparky disconnected");
+      dRec.resolve({ active: null, last: null, history: [parent], defaults, runner: okRunner }); await flush(); await flush();
+      expect([auth.container.querySelector('[role="alert"]')?.textContent?.includes("Runner sparky disconnected"), btn(auth.container, "Run recommended retries").disabled]).toEqual([true, true]);
+      await act(async () => auth.root.unmount());
+    } finally { vi.useRealTimers(); }
   });
 
   it("runs selected groups sequentially on confirmed completion only and supports Stop remaining groups", async () => {
@@ -571,7 +627,7 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
       vi.mocked(startQualityBench).mockImplementation(async (_s, req) => { const j = jobFromReq(parent, `b-q-${++seq}`, req, "running"); started.push(j); jobsById.set(j.benchId, j); return j; });
 
       const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-      await flush(); await act(async () => btn(container, "Retry failed items").click()); await act(async () => btn(container, "Recommended retries").click()); await flush(); await flush();
+      await flush(); await openLatest(container); await act(async () => btn(container, "Retry failed items").click()); await act(async () => btn(container, "Recommended retries").click()); await flush(); await flush();
       await act(async () => (container.querySelector('input[data-testid="rec-group-optional"]') as HTMLInputElement).click());
       await act(async () => btn(container, "Run recommended retries").click()); await flush();
       expect(vi.mocked(startQualityBench).mock.calls[0][1]).toMatchObject({ retryOf: "b-rec-parent", boundedThinking: true, categories: ["mmlupro"], retryItemIds: ["mmlupro-00259", "mmlupro-12026"] });
@@ -597,7 +653,7 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
 
       vi.mocked(startQualityBench).mockClear(); seq = 0; started.length = 0;
       const run2 = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
-      await flush(); await act(async () => btn(run2.container, "Retry failed items").click()); await act(async () => btn(run2.container, "Recommended retries").click()); await flush(); await flush();
+      await flush(); await openLatest(run2.container); await act(async () => btn(run2.container, "Retry failed items").click()); await act(async () => btn(run2.container, "Recommended retries").click()); await flush(); await flush();
       await act(async () => btn(run2.container, "Run recommended retries").click()); await flush();
       await act(async () => btn(run2.container, "Stop remaining groups").click());
       jobsById.set(started[0].benchId, { ...started[0], status: "completed", completedAt: 5 });
@@ -618,6 +674,7 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
         const r = render(<QualityBenchDialog open variant={variant} sparkId="s1" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />);
         await flush();
         const scope = variant === "modal" ? (document.querySelector('[role="dialog"]') as HTMLElement) : r.container;
+        await openLatest(scope);
         await act(async () => btn(scope, "Retry failed items").click()); await act(async () => btn(scope, "Recommended retries").click()); await flush(); await flush();
         await act(async () => btn(scope, "Run recommended retries").click()); await flush();
         return { ...r, scope };
@@ -664,14 +721,15 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
 
       // 5) Late start from an old queue never overwrites a new target/queue.
       const parent2: QualityBenchJob = { ...parent, benchId: "b-rec-parent-2", sparkId: "s2" };
+      jobsById.set(parent2.benchId, parent2);
       let resolveOld!: (j: QualityBenchJob) => void;
-      vi.mocked(listQualityBench).mockImplementation(async (sid) => ({ active: null, last: sid === "s2" ? parent2 : parent, history: [sid === "s2" ? parent2 : parent], defaults }));
+      vi.mocked(listQualityBench).mockImplementation(async (sid) => ({ active: null, last: null, history: [sid === "s2" ? parent2 : parent], defaults }));
       vi.mocked(startQualityBench).mockReset()
         .mockImplementationOnce(() => new Promise<QualityBenchJob>((res) => { resolveOld = res; }))
         .mockImplementationOnce(async (_s, req) => { const j = jobFromReq(parent2, "b-s2-1", req, "running"); jobsById.set(j.benchId, j); return j; });
       const late = await openAndLaunch();
       act(() => late.root.render(<QualityBenchDialog open variant="page" sparkId="s2" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />));
-      await flush(); await act(async () => btn(late.scope, "Retry failed items").click()); await act(async () => btn(late.scope, "Recommended retries").click()); await flush(); await flush();
+      await flush(); await openLatest(late.scope); await act(async () => btn(late.scope, "Retry failed items").click()); await act(async () => btn(late.scope, "Recommended retries").click()); await flush(); await flush();
       await act(async () => btn(late.scope, "Run recommended retries").click()); await flush();
       resolveOld(jobFromReq(parent, "b-old-1", vi.mocked(startQualityBench).mock.calls[0][1], "completed"));
       await flush();
@@ -681,8 +739,8 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
       // 6) Stale in-flight poll after Stop remaining groups or target change never advances.
       vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: parent, history: [parent], defaults });
       let resolvePoll!: (j: QualityBenchJob) => void;
-      vi.mocked(getQualityBench).mockImplementationOnce(() => new Promise<QualityBenchJob>((res) => { resolvePoll = res; }));
       startOnce("b-stale-1"); const st = await openAndLaunch();
+      vi.mocked(getQualityBench).mockImplementationOnce(() => new Promise<QualityBenchJob>((res) => { resolvePoll = res; }));
       await tickPoll();
       await act(async () => btn(st.scope, "Stop remaining groups").click());
       resolvePoll({ ...j1, status: "completed", completedAt: 6 }); await flush();
@@ -690,8 +748,8 @@ describe("Recommended MMLU-Pro retries & sequential queue", () => {
       await act(async () => st.root.unmount());
 
       let resolvePoll2!: (j: QualityBenchJob) => void;
-      vi.mocked(getQualityBench).mockImplementationOnce(() => new Promise<QualityBenchJob>((res) => { resolvePoll2 = res; }));
       startOnce("b-stale-2"); const st2 = await openAndLaunch();
+      vi.mocked(getQualityBench).mockImplementationOnce(() => new Promise<QualityBenchJob>((res) => { resolvePoll2 = res; }));
       await tickPoll();
       act(() => st2.root.render(<QualityBenchDialog open variant="page" sparkId="s2" llmPort={18000} modelId="DS41" contextLength={1048576} engine="ds41-fast" />));
       await flush();

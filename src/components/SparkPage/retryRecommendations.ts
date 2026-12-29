@@ -149,14 +149,14 @@ export function extractRecoveredFromSibling(
 
 export async function loadSiblingRecoveries(
   sparkId: string, parentJob: QualityBenchJob, targetIds: ReadonlySet<string>, benchPort: number,
-  listFn: (id: string, port?: number, historyPort?: number | "all") => Promise<QualityBenchListResponse> = listQualityBench,
+  listFn: (id: string, port?: number, historyPort?: number | "all", view?: "poll") => Promise<QualityBenchListResponse> = listQualityBench,
   getFn: (id: string, benchId: string) => Promise<QualityBenchJob> = getQualityBench,
 ): Promise<SiblingRecoveryState> {
   if (!targetIds.size) return { ...EMPTY_SIBLING_RECOVERY, status: "ok" };
   if (parentJob.sparkId !== sparkId) return { ...EMPTY_SIBLING_RECOVERY, status: "failed", error: "Parent benchmark does not match Spark" };
   const queryPort = Number.isInteger(parentJob.config?.port) ? parentJob.config.port : benchPort;
   let data: QualityBenchListResponse;
-  try { data = await listFn(sparkId, queryPort, "all"); }
+  try { data = await listFn(sparkId, queryPort, "all", "poll"); }
   catch (err: unknown) { return { ...EMPTY_SIBLING_RECOVERY, status: "failed", error: err instanceof Error ? err.message : String(err) }; }
   const runner = data?.runner ?? null;
   if (runner?.mode === "remote" && (!runner.connected || runner.stale)) {

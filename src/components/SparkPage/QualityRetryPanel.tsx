@@ -192,15 +192,22 @@ export function QualityRetryReview({
   const [rowOverrides, setRowOverrides] = useState<Map<string, RetryRowAssignment>>(() => new Map());
   const [excludedGroups, setExcludedGroups] = useState<Set<RetryExecutionMode>>(() => new Set());
 
-  const startHistoryCheck = () => { setHistoryOptIn(false); setLoadedHistoryKey(null); setRecoveryState((p) => (p.status === "loading" && p.error === null ? p : { ...p, status: "loading", error: null })); setRecheckSeq((n) => n + 1); };
-  const openRecommended = () => { startHistoryCheck(); setView("recommended"); };
-  const openManual = () => { setHistoryOptIn(false); setLoadedHistoryKey(null); setView("manual"); };
-  useEffect(() => { if (!canRecommend && view === "recommended") { setHistoryOptIn(false); setLoadedHistoryKey(null); setView("manual"); } }, [canRecommend, view]);
-
   const mmluIdSet = useMemo(() => new Set(rows.filter((r) => r.category === "mmlupro").map((r) => r.id)), [rows]);
   const mmluIdKey = useMemo(() => [...mmluIdSet].sort().join(","), [mmluIdSet]);
   const historyKey = `${sparkId ?? ""}:${sourceJob.benchId}:${benchPort ?? sourceJob.config.port ?? ""}:${mmluIdKey}:${recheckSeq}`;
   const nonMmluCount = rows.length - mmluIdSet.size;
+  const historyPending = recoveryState.status === "idle" || recoveryState.status === "loading" || loadedHistoryKey !== historyKey;
+
+  const startHistoryCheck = (force = false) => {
+    if (submitting || (!force && view === "recommended" && historyPending)) return;
+    setHistoryOptIn(false); setLoadedHistoryKey(null);
+    setRecoveryState((p) => (p.status === "loading" && p.error === null ? p : { ...p, status: "loading", error: null }));
+    setRecheckSeq((n) => n + 1);
+  };
+  const openRecommended = () => { startHistoryCheck(true); setView("recommended"); };
+  const openManual = () => { setHistoryOptIn(false); setLoadedHistoryKey(null); setView("manual"); };
+  useEffect(() => { if (!canRecommend && view === "recommended") { setHistoryOptIn(false); setLoadedHistoryKey(null); setView("manual"); } }, [canRecommend, view]);
+
   useEffect(() => {
     if (view !== "recommended" || !canRecommend || !sparkId) return;
     let cancelled = false, fetchRunnerDown = false;
@@ -209,14 +216,19 @@ export function QualityRetryReview({
     const onErr = (err: unknown) => {
       if (cancelled) return;
       const down = fetchRunnerDown || isRunnerUnavailableError(err);
-      setRecoveryState({ ...EMPTY_SIBLING_RECOVERY, status: down ? "stale" : "failed", runnerDisconnected: down, error: err instanceof Error ? err.message : String(err) });
+      const message = err instanceof Error ? err.message : String(err);
+      setRecoveryState({ ...EMPTY_SIBLING_RECOVERY, status: down ? "stale" : "failed", runnerDisconnected: down, error: message });
       setLoadedHistoryKey(historyKey);
     };
     try {
       void loadSiblingRecoveries(sparkId, sourceJob, mmluIdSet, benchPort ?? sourceJob.config.port,
-        async (id, port, hp) => { try { return await listQualityBench(id, port, hp); } catch (e: unknown) { if (isRunnerUnavailableError(e)) fetchRunnerDown = true; throw e; } },
+        async (id, port, hp, listView) => { try { return await listQualityBench(id, port, hp, listView); } catch (e: unknown) { if (isRunnerUnavailableError(e)) fetchRunnerDown = true; throw e; } },
         async (id, bid) => { try { return await getQualityBench(id, bid); } catch (e: unknown) { if (isRunnerUnavailableError(e)) fetchRunnerDown = true; throw e; } },
-      ).then((res) => { if (!cancelled) { setRecoveryState(fetchRunnerDown ? { ...res, status: "stale", runnerDisconnected: true } : res); setLoadedHistoryKey(historyKey); } }).catch(onErr);
+      ).then((res) => {
+        if (cancelled) return;
+        setRecoveryState(fetchRunnerDown ? { ...res, status: "stale" as const, runnerDisconnected: true } : res);
+        setLoadedHistoryKey(historyKey);
+      }).catch(onErr);
     } catch (err: unknown) { onErr(err); }
     return () => { cancelled = true; };
   }, [view, canRecommend, sparkId, sourceJob, mmluIdSet, benchPort, historyKey]);
@@ -234,7 +246,6 @@ export function QualityRetryReview({
   }, [recItems, rowOverrides, excludedGroups]);
 
   const hasOverrides = rowOverrides.size > 0 || excludedGroups.size > 0;
-  const historyPending = recoveryState.status === "idle" || recoveryState.status === "loading" || loadedHistoryKey !== historyKey;
   const remoteBlocked = recoveryState.status === "stale" || recoveryState.runnerDisconnected || Boolean(recoveryState.runner?.mode === "remote" && (!recoveryState.runner.connected || recoveryState.runner.stale)) || Boolean(runner?.mode === "remote" && (!runner.connected || runner.stale));
   const historyDegraded = !historyPending && (remoteBlocked || recoveryState.status === "failed" || recoveryState.status === "missing" || recoveryState.status === "partial");
   const canRunRecommended = !submitting && recBuckets.selectedGroups.length > 0 && !historyPending && !remoteBlocked && (recoveryState.status === "ok" || (historyDegraded && historyOptIn));
@@ -279,7 +290,7 @@ export function QualityRetryReview({
                 : t("quality.retry.recHistoryPartial", { failed: recoveryState.failedSiblings, skipped: recoveryState.skippedSiblings })}
             </p>
             <div className="q-rec-banner__actions">
-              <button type="button" className="qsel-bulk__btn" disabled={submitting} onClick={startHistoryCheck}>{t("quality.retry.recHistoryRecheck")}</button>
+              <button type="button" className="qsel-bulk__btn" disabled={submitting || historyPending} onClick={() => startHistoryCheck()}>{t("quality.retry.recHistoryRecheck")}</button>
               <button type="button" className="qsel-bulk__btn" disabled={submitting} onClick={openManual}>{t("quality.retry.recHistoryManual")}</button>
             </div>
             {!remoteBlocked && <label className="q-retry__radio"><input type="checkbox" data-testid="rec-history-opt-in" checked={historyOptIn} disabled={submitting} onChange={(e) => setHistoryOptIn(e.target.checked)} /><span>{t("quality.retry.recHistoryOptIn")}</span></label>}

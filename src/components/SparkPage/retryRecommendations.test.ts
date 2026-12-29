@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
-import type { QualityBenchJob } from "../../api/types";
+import { describe, expect, it, vi } from "vitest";
+import type { QualityBenchDefaults, QualityBenchJob } from "../../api/types";
 import {
-  extractRecoveredFromSibling, matchesQueueStepJob, matchesStepItemIds, type RetryQueueStepState,
+  extractRecoveredFromSibling, loadSiblingRecoveries, matchesQueueStepJob, matchesStepItemIds, type RetryQueueStepState,
 } from "./retryRecommendations";
 
 const baseCfg = {
@@ -55,5 +55,39 @@ describe("retryRecommendations", () => {
     expect(extractRecoveredFromSibling(dup, "retry-1", parentJob, targets)).toEqual({ ok: false });
     expect(extractRecoveredFromSibling(missing, "retry-1", parentJob, targets)).toEqual({ ok: false });
     expect(extractRecoveredFromSibling(unselected, "retry-1", parentJob, targets)).toEqual({ ok: false });
+  });
+
+  it("loadSiblingRecoveries requests poll view, preserves fresh runner state, and fetches only matched sibling details", async () => {
+    const defaults = {} as QualityBenchDefaults;
+    const targets = new Set(["A", "B"]);
+    const summary = (over: Record<string, unknown> = {}, cfg: Record<string, unknown> = {}) =>
+      makeRetryJob({ results: { overallPct: null, skippedLongSizes: [], itemCount: 2, categories: {} }, ...over }, cfg);
+    const matched = summary({ benchId: "sib-match" });
+    const ignored = [
+      summary({ benchId: "sib-fail", status: "failed" }),
+      summary({ benchId: "sib-other-parent" }, { retryOf: "parent-2" }),
+      summary({ benchId: "sib-other-port" }, { port: 8001 }),
+      summary({ benchId: "sib-unrelated" }, { retryItemIds: ["Z"] }),
+    ];
+    const freshRunner = { mode: "remote" as const, id: "spark-1", connected: true, stale: false, error: null, lastSyncAt: 42 };
+    const listFn = vi.fn(async () => ({ active: null, last: null, history: [matched, ...ignored, parentJob], defaults, runner: freshRunner }));
+    const getFn = vi.fn(async (_id: string, bid: string) =>
+      makeRetryJob({ benchId: bid, results: { items: [{ id: "A", category: "mmlupro", ok: true }, { id: "B", category: "mmlupro", ok: false }] } }),
+    );
+    const res = await loadSiblingRecoveries("spark-1", parentJob, targets, 8000, listFn, getFn);
+    expect(listFn).toHaveBeenCalledWith("spark-1", 8000, "all", "poll");
+    expect(getFn.mock.calls).toEqual([["spark-1", "sib-match"]]);
+    expect(res).toMatchObject({ status: "ok", checkedSiblings: 1, runner: freshRunner, runnerDisconnected: false });
+    expect([...res.recoveredById.keys()]).toEqual(["A"]);
+
+    const staleRunner = { mode: "remote" as const, id: "spark-1", connected: false, stale: true, error: "offline", lastSyncAt: 10 };
+    const getSkipped = vi.fn();
+    const staleRes = await loadSiblingRecoveries("spark-1", parentJob, targets, 8000, vi.fn(async () => ({ active: null, last: null, history: [matched, parentJob], defaults, runner: staleRunner })), getSkipped);
+    expect(staleRes).toMatchObject({ status: "stale", runnerDisconnected: true, runner: staleRunner, error: "offline" });
+    expect(getSkipped).not.toHaveBeenCalled();
+
+    const failRes = await loadSiblingRecoveries("spark-1", parentJob, targets, 8000, vi.fn(async () => { throw new Error("poll failed"); }), getSkipped);
+    expect(failRes).toMatchObject({ status: "failed", error: "poll failed" });
+    expect(getSkipped).not.toHaveBeenCalled();
   });
 });

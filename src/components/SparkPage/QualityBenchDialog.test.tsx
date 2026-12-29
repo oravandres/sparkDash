@@ -69,6 +69,11 @@ function run(benchId: string, label: string, oks: boolean[], hashPrefix: string)
 }
 
 describe("QualityBenchDialog", () => {
+  const openLatest = async (root: ParentNode) => {
+    await act(async () => (root.querySelector(".q-latest button.btn--primary") as HTMLButtonElement).click());
+    await flush();
+  };
+
   beforeEach(() => {
     vi.mocked(listQualityBenchFleet).mockResolvedValue({ runs: [], references: {} });
   });
@@ -104,13 +109,14 @@ describe("QualityBenchDialog", () => {
     });
     current.config.modelId = "GLM-5.3-Flash-FP8";
     other.config.modelId = "GLM-5.3-Flash";
-    vi.mocked(getQualityBench).mockResolvedValue(other);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "b-rtx" ? current : other));
     const { root } = render(
       <QualityBenchDialog open sparkId="s1" llmPort={8888} modelId="GLM-5.3-Flash-FP8" contextLength={32768} onClose={() => {}} />
     );
     await flush();
-    await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
+    await flush();
     // the pinned reference of the family was selected on its own, fetched from the other unit
     expect(getQualityBench).toHaveBeenCalledWith("s2", "b-spark");
     const select = dialog.querySelector("select") as HTMLSelectElement;
@@ -143,9 +149,10 @@ describe("QualityBenchDialog", () => {
       <QualityBenchDialog open sparkId="s1" llmPort={8888} modelId="GLM-5.3-Flash" contextLength={32768} onClose={() => {}} />
     );
     await flush();
-    await flush();
-    await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
+    await flush();
+    await flush();
     expect(getQualityBench).toHaveBeenCalledWith("s1", "b-gone");
     const text = dialog.textContent ?? "";
     expect(text).not.toContain("Benchmark not found");
@@ -171,6 +178,7 @@ describe("QualityBenchDialog", () => {
     );
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     const text = dialog.textContent ?? "";
     expect(text).toContain("1 reply ran out of token budget before answering, left out");
     expect(text).toContain("budget-limited");
@@ -217,6 +225,7 @@ describe("QualityBenchDialog", () => {
     );
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     const text = dialog.textContent ?? "";
     expect(text).toContain("tensorfold 1.1.9 · exl3 4-bit · KV fp8 · TP 2 · spec DFlash2 · ckpt 8be9949d8f6a");
     expect(text).toContain("prompt logprobs: yes, K ≤ 128");
@@ -253,12 +262,13 @@ describe("QualityBenchDialog", () => {
     const reference = div("d-ref", '{"name":"Ada","age":37}');
     const { items: _i, ...refSummary } = reference.results;
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: current, history: [current, { ...reference, results: refSummary }], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(reference);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "d-quant" ? current : reference));
     const { root } = render(
       <QualityBenchDialog open sparkId="s1" llmPort={8888} modelId="test-model" contextLength={32768} onClose={() => {}} />
     );
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     expect(dialog.textContent).toContain("2 stored replies, greedy, thinking off");
     expect(dialog.querySelector(".q-div")?.textContent).toContain("Terminated100.0%");
     const select = dialog.querySelector("select") as HTMLSelectElement;
@@ -297,7 +307,7 @@ describe("QualityBenchDialog", () => {
     const reference = fid("f-ref", 1.2);
     const { items: _i, ...refSummary } = reference.results;
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: current, history: [current, { ...reference, results: refSummary }], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(reference);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "f-quant" ? current : reference));
     vi.mocked(getQualityFidelityCompare).mockResolvedValue({
       a: "f-quant", b: "f-ref", comparable: true, reason: null, k: { a: 20, b: 20 }, tokens: 8000, matchedDocs: 2, mismatchedDocs: 0,
       nllA: 1.2345, nllB: 1.2, pplA: 3.44, pplB: 3.32, dNll: 0.0345, dNllCi: [0.01, 0.06], top1AgreementPct: 97.5, tailLossPct: 0.4, divergence: 0.012,
@@ -311,6 +321,7 @@ describe("QualityBenchDialog", () => {
     );
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     let text = dialog.textContent ?? "";
     expect(text).toContain("8,000 tokens in 2 documents · top-20");
     expect(text).toContain("1.2345");
@@ -375,7 +386,7 @@ describe("QualityBenchDialog", () => {
     const reference = fid0("f0-ref", 1.2);
     const { items: _i, ...refSummary } = reference.results;
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: current, history: [current, { ...reference, results: refSummary }], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(reference);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "f0-cur" ? current : reference));
     vi.mocked(getQualityFidelityCompare).mockResolvedValue({
       a: "f0-cur", b: "f0-ref", comparable: true, reason: null, k: { a: 0, b: 0 }, tokens: 8000, matchedDocs: 2, mismatchedDocs: 0,
       nllA: 1.225, nllB: 1.2, pplA: 3.404, pplB: 3.32, dNll: 0.025, dNllCi: [0.01, 0.04], top1AgreementPct: null, tailLossPct: null, divergence: null,
@@ -389,6 +400,7 @@ describe("QualityBenchDialog", () => {
     );
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     let text = dialog.textContent ?? "";
     expect(text).toContain("actual tokens only");
     expect(text).not.toContain("K ≤ 0");
@@ -429,6 +441,7 @@ describe("QualityBenchDialog", () => {
     );
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     const text = dialog.textContent ?? "";
     expect(text).toContain("94.4");
     expect(text).toContain("95% CI 91.9–96.2");
@@ -450,6 +463,7 @@ describe("QualityBenchDialog", () => {
     );
     await flush();
     const dialog2 = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog2);
     expect(dialog2.textContent).toContain("Partial run — no headline overall");
     expect(dialog2.querySelector(".q-score__ring")?.textContent).toContain("—");
     expect(dialog2.textContent).toContain("15.0–85.0");
@@ -475,7 +489,7 @@ describe("QualityBenchDialog", () => {
         maxConcurrency: 16,
       },
     });
-    vi.mocked(getQualityBench).mockResolvedValue(previous);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "b2" ? current : previous));
 
     render(
       <QualityBenchDialog open onClose={() => {}} sparkId="s1" llmPort={8888} modelId="test-model" contextLength={32768} />
@@ -483,6 +497,7 @@ describe("QualityBenchDialog", () => {
     await flush();
 
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     expect(dialog.textContent).toContain("75.0%");
     expect(dialog.textContent).toContain("3/4");
 
@@ -524,16 +539,17 @@ describe("QualityBenchDialog", () => {
       history: [current, { ...other, results: otherSummary }],
       defaults,
     });
-    vi.mocked(getQualityBench).mockResolvedValue(other);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "b2" ? current : other));
 
     render(
       <QualityBenchDialog open onClose={() => {}} sparkId="s1" llmPort={18891} modelId="m" contextLength={32768} />
     );
     await flush();
 
-    // The port selects the endpoint of the new run; history is requested for all ports.
-    expect(listQualityBench).toHaveBeenCalledWith("s1", 18891, "all");
+    // The port selects the endpoint of the new run; history is requested for all ports via poll view.
+    expect(listQualityBench).toHaveBeenCalledWith("s1", 18891, "all", "poll");
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     const select = dialog.querySelector("select") as HTMLSelectElement;
     expect(select.options).toHaveLength(2);
     expect(select.options[1].textContent).toContain("port 8888");
@@ -553,10 +569,11 @@ describe("QualityBenchDialog", () => {
       history: [current, { ...previous, results: prevSummary }],
       defaults,
     });
-    vi.mocked(getQualityBench).mockResolvedValue(previous);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "b2" ? current : previous));
     render(<QualityBenchDialog open onClose={() => {}} sparkId="s1" llmPort={8888} modelId="test-model" contextLength={32768} />);
     await flush();
     const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    await openLatest(dialog);
     const select = dialog.querySelector("select") as HTMLSelectElement;
     await act(async () => {
       select.value = "b1";
@@ -570,8 +587,10 @@ describe("QualityBenchDialog", () => {
   it("starts a new run with a blank label and marks the item filters as toggles", async () => {
     const current = run("b2", "fp4 KV", [true, false], "a");
     vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: current, history: [current], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(current);
     render(<QualityBenchDialog open variant="page" onClose={() => {}} sparkId="s1" llmPort={8888} modelId="test-model" contextLength={32768} />);
     await flush();
+    await openLatest(document);
     const input = document.querySelector('input[placeholder="e.g. fp4 KV"]') as HTMLInputElement;
     expect(input.value).toBe("");
     const filters = [...document.querySelectorAll("details button")] as HTMLButtonElement[];
@@ -660,19 +679,27 @@ describe("QualityBenchDialog", () => {
     expect(size8k.disabled).toBe(true);
   });
 
-  it("loads the full run once and keeps it visible during lightweight page polls", async () => {
+  it("loads history via poll on entry, fetches full run once on demand, and keeps it visible during page polls", async () => {
     vi.useFakeTimers();
     try {
       const current = run("b2", "fp4 KV", [true, true], "a");
-      const data = { active: null, history: [current], defaults };
-      vi.mocked(listQualityBench).mockReset()
-        .mockResolvedValueOnce({ ...data, last: current })
-        .mockResolvedValue({ ...data, last: null });
+      const { items: _i, ...summary } = current.results;
+      const data = { active: null, last: null, history: [{ ...current, results: { ...summary, itemCount: 2 } }], defaults };
+      vi.mocked(listQualityBench).mockReset().mockResolvedValue(data);
+      vi.mocked(getQualityBench).mockReset().mockResolvedValue(current);
       const { container } = render(<QualityBenchDialog open variant="page" onClose={() => {}} sparkId="s1" llmPort={8888} modelId="test-model" contextLength={32768} />);
+      await flush();
+      expect(listQualityBench).toHaveBeenNthCalledWith(1, "s1", 8888, "all", "poll");
+      expect(getQualityBench).not.toHaveBeenCalled();
+      expect(container.querySelector(".q-score")).toBeNull();
+      await openLatest(container);
+      expect(getQualityBench).toHaveBeenCalledTimes(1);
+      expect(getQualityBench).toHaveBeenCalledWith("s1", "b2");
+      expect(container.querySelector(".q-score")).not.toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-      expect(listQualityBench).toHaveBeenNthCalledWith(1, "s1", 8888, "all");
       expect(listQualityBench).toHaveBeenNthCalledWith(2, "s1", 8888, "all", "poll");
-      expect(container.querySelector(".bench-status-pill--completed")).not.toBeNull();
+      expect(getQualityBench).toHaveBeenCalledTimes(1);
+      expect(container.querySelector(".q-score")).not.toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -735,6 +762,7 @@ describe("QualityBenchDialog", () => {
   it("deletes the open run from the dialog footer", async () => {
     const current = run("b2", "fp4 KV", [true, true], "a");
     vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: current, history: [current], defaults });
+    vi.mocked(getQualityBench).mockReset().mockResolvedValue(current);
     vi.mocked(deleteQualityBenchRun).mockResolvedValue({ success: true });
     const confirmStub = vi.fn(() => true);
     vi.stubGlobal("confirm", confirmStub);
@@ -743,6 +771,7 @@ describe("QualityBenchDialog", () => {
       await flush();
 
       const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+      await openLatest(dialog);
       const del = [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Delete run") as HTMLButtonElement;
       expect(del).toBeTruthy();
       await act(async () => del.click());
@@ -846,10 +875,11 @@ describe("QualityBenchDialog", () => {
     fidOnly.results.overallPct = null;
     fidOnly.results.categories = { fidelity: { passed: 1, total: 1, scored: 1, pct: null, errors: 0, meanCompletionTokens: 0, hitMaxTokens: 0 } };
     vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: bounded, history: [bounded, legacy, fidOnly], defaults });
-    vi.mocked(getQualityBench).mockResolvedValue(legacy);
+    vi.mocked(getQualityBench).mockImplementation(async (_id, benchId) => (benchId === "b-bnd" ? bounded : legacy));
 
     const { container, root } = openPage();
     await flush();
+    await openLatest(container);
     expect(container.querySelector(".bench-status-row")?.textContent).toContain("Bounded thinking");
     expect(container.querySelector(".q-engine")?.textContent).toContain("timed out");
     expect(container.querySelector(".q-engine")?.textContent).not.toContain("prompt logprobs: no");
@@ -879,8 +909,10 @@ describe("QualityBenchDialog", () => {
     leg404.engine = mkEng({ promptLogprobs: false, shape: null, reason: "HTTP 404: Not Found", probedAt: 1 });
     leg404.results.fidelityUnsupported = "HTTP 404: Not Found";
     vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: legTo, history: [legTo, leg404], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(legTo);
     const vTo = openPage();
     await flush();
+    await openLatest(vTo.container);
     expect(vTo.container.querySelector(".q-engine")?.textContent).toContain("prompt logprobs: timed out");
     expect(vTo.container.querySelector(".q-engine")?.textContent).not.toContain("prompt logprobs: no");
     expect(vTo.container.querySelector(".q-fid__unsupported")?.textContent).toContain("Fidelity skipped after probe timeout:");
@@ -888,8 +920,10 @@ describe("QualityBenchDialog", () => {
     expect([legTo.results.fidelitySkipped, legTo.engine.capabilities?.status]).toEqual([undefined, undefined]);
     await act(async () => vTo.root.unmount());
     vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: leg404, history: [leg404], defaults });
+    vi.mocked(getQualityBench).mockResolvedValue(leg404);
     const v404 = openPage();
     await flush();
+    await openLatest(v404.container);
     expect(v404.container.querySelector(".q-engine")?.textContent).toContain("prompt logprobs: no");
     expect(v404.container.querySelector(".q-fid__unsupported")?.textContent).toContain("Fidelity was skipped: HTTP 404");
     expect(qualityComparisonText(leg404, legTo)).toMatch(/prompt logprobs no[\s\S]*Fidelity skipped: HTTP 404/);
@@ -954,5 +988,157 @@ describe("QualityBenchDialog", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("loads lightweight history on demand in page and modal, highlights the latest completed port run, and scopes ports via poll", async () => {
+    const summaryOf = (j: QualityBenchJob): QualityBenchJob => { const { items, ...rest } = j.results; return { ...j, results: { ...rest, itemCount: items?.length ?? 0 } }; };
+    const retryRun = { ...run("b-retry", "retry subset", [true], "r"), config: { ...run("b-retry", "retry subset", [true], "r").config, port: 18000, retryOf: "b-full-18k", retryItemIds: ["qa-fixed-0"] } };
+    const failedRun = { ...run("b-fail", "failed run", [false], "f"), status: "failed" as const, error: "aborted", config: { ...run("b-fail", "failed run", [false], "f").config, port: 18000 } };
+    const otherPort = { ...run("b-8888", "port8888 run", [true, false], "p"), config: { ...run("b-8888", "port8888 run", [true, false], "p").config, port: 8888 } };
+    const latest18k = { ...run("b-full-18k", "latest 18k", [true, true, true, false], "m"), config: { ...run("b-full-18k", "latest 18k", [true, true, true, false], "m").config, port: 18000 } };
+    const allSummaries = [retryRun, failedRun, otherPort, latest18k].map(summaryOf);
+    vi.mocked(listQualityBench).mockReset().mockImplementation(async (_id, _port, hp) => ({ active: null, last: null, history: hp === 8888 ? [summaryOf(otherPort)] : allSummaries, defaults }));
+    vi.mocked(getQualityBench).mockReset().mockImplementation(async (_id, bid) => (bid === "b-full-18k" ? latest18k : otherPort));
+
+    const page = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="m" contextLength={32768} />);
+    await flush();
+    expect(listQualityBench).toHaveBeenCalledWith("s1", 18000, "all", "poll");
+    expect([vi.mocked(getQualityBench).mock.calls.length, page.container.querySelector(".bp-empty"), page.container.querySelector(".q-score"), page.container.querySelector(".q-latest")?.textContent?.includes("latest 18k")]).toEqual([0, null, null, true]);
+    await openLatest(page.container);
+    expect([vi.mocked(getQualityBench).mock.calls[0], Boolean(page.container.querySelector(".q-score"))]).toEqual([["s1", "b-full-18k"], true]);
+    const scopeSelect = page.container.querySelector('select[aria-label="History scope"]') as HTMLSelectElement;
+    await act(async () => { scopeSelect.value = "8888"; scopeSelect.dispatchEvent(new Event("change", { bubbles: true })); });
+    await flush();
+    expect(listQualityBench).toHaveBeenLastCalledWith("s1", 18000, 8888, "poll");
+    await act(async () => page.root.unmount());
+
+    vi.mocked(listQualityBench).mockClear(); vi.mocked(getQualityBench).mockClear();
+    const modal = render(<QualityBenchDialog open sparkId="s1" llmPort={18000} modelId="m" contextLength={32768} onClose={() => {}} />);
+    await flush();
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+    expect(listQualityBench).toHaveBeenCalledWith("s1", 18000, "all", "poll");
+    expect([vi.mocked(getQualityBench).mock.calls.length, dialog.querySelector(".q-saved .q-latest")?.textContent?.includes("latest 18k"), dialog.querySelectorAll(".q-saved details tbody tr").length, Boolean(dialog.querySelector(".qsel"))]).toEqual([0, true, 4, true]);
+    await openLatest(dialog);
+    expect([vi.mocked(getQualityBench).mock.calls[0], Boolean(dialog.querySelector(".q-score")), dialog.querySelector(".qsel")]).toEqual([["s1", "b-full-18k"], true, null]);
+    await act(async () => ([...dialog.querySelectorAll("button")].find((b) => b.textContent === "Run again") as HTMLButtonElement).click());
+    expect([Boolean(dialog.querySelector(".q-saved .q-latest")), Boolean(dialog.querySelector(".qsel"))]).toEqual([true, true]);
+    await act(async () => modal.root.unmount());
+  });
+
+  it("ignores stale view/list responses across user selection, start, scope change, and surfaces load failures cleanly", async () => {
+    const defer = <T,>() => { let resolve!: (v: T) => void, reject!: (e: Error) => void; return { promise: new Promise<T>((res, rej) => { resolve = res; reject = rej; }), resolve, reject }; };
+    const summaryOf = (j: QualityBenchJob): QualityBenchJob => { const { items, ...rest } = j.results; return { ...j, results: { ...rest, itemCount: items?.length ?? 0 } }; };
+    const r1 = run("b-r1", "run one", [true, false], "a"), r2 = run("b-r2", "run two", [true, true], "b");
+    r1.config.port = 8888; r2.config.port = 18000;
+
+    // 1) Out-of-order View(r1)->View(r2), stale scope change, duplicate click & deleted loading run.
+    const d1 = defer<QualityBenchJob>(), d2 = defer<QualityBenchJob>(), dErr = defer<QualityBenchJob>(), dScopeSlow = defer<Awaited<ReturnType<typeof listQualityBench>>>();
+    vi.mocked(listQualityBench).mockReset()
+      .mockResolvedValueOnce({ active: null, last: null, history: [summaryOf(r2), summaryOf(r1)], defaults })
+      .mockImplementationOnce(() => dScopeSlow.promise)
+      .mockResolvedValue({ active: null, last: null, history: [summaryOf(r2)], defaults });
+    vi.mocked(getQualityBench).mockReset().mockImplementationOnce(() => d1.promise).mockImplementationOnce(() => d2.promise);
+    const viewRace = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="m" contextLength={32768} />);
+    await flush();
+    const rowBtns = () => [...viewRace.container.querySelectorAll(".bp-table tbody tr")].map((tr) => tr.querySelector("button") as HTMLButtonElement);
+    await act(async () => rowBtns()[1].click());
+    expect(rowBtns()[1].disabled).toBe(true);
+    await act(async () => rowBtns()[0].click());
+    d2.resolve(r2); await flush(); d1.resolve(r1); await flush();
+    const activeRow = viewRace.container.querySelector(".bp-table tbody tr.is-active")?.textContent ?? "";
+    expect(activeRow).toContain("run two");
+    expect(activeRow).not.toContain("run one");
+    const scopeSel = viewRace.container.querySelector('select[aria-label="History scope"]') as HTMLSelectElement;
+    await act(async () => { scopeSel.value = "8888"; scopeSel.dispatchEvent(new Event("change", { bubbles: true })); });
+    await act(async () => { scopeSel.value = "18000"; scopeSel.dispatchEvent(new Event("change", { bubbles: true })); });
+    await flush();
+    dScopeSlow.resolve({ active: null, last: null, history: [summaryOf(r1)], defaults });
+    await flush();
+    expect([viewRace.container.querySelectorAll(".bp-table tbody tr").length, viewRace.container.querySelector(".bp-table tbody")?.textContent?.includes("run two")]).toEqual([1, true]);
+    vi.mocked(getQualityBench).mockReset().mockImplementationOnce(() => dErr.promise);
+    await act(async () => rowBtns()[0].click());
+    expect(getQualityBench).not.toHaveBeenCalled();
+    vi.mocked(listQualityBench).mockResolvedValue({ active: null, last: null, history: [summaryOf(r2), summaryOf(r1)], defaults });
+    await act(async () => { scopeSel.value = "all"; scopeSel.dispatchEvent(new Event("change", { bubbles: true })); });
+    await flush();
+    await act(async () => rowBtns()[1].click());
+    await act(async () => rowBtns()[1].click());
+    expect(getQualityBench).toHaveBeenCalledTimes(1);
+    vi.mocked(deleteQualityBenchRun).mockResolvedValue({ success: true });
+    vi.stubGlobal("confirm", () => true);
+    try {
+      const delBtn = [...viewRace.container.querySelectorAll(".bp-table tbody tr")[1].querySelectorAll("button")].find((b) => b.textContent === "Delete") as HTMLButtonElement;
+      await act(async () => delBtn.click()); await flush();
+      dErr.reject(new Error("stale 404")); await flush();
+      expect(viewRace.container.textContent).not.toContain("stale 404");
+    } finally { vi.unstubAllGlobals(); }
+    await act(async () => viewRace.root.unmount());
+
+    // 2) Delayed initial poll resolving after Start never overwrites the live run.
+    const dInit = defer<Awaited<ReturnType<typeof listQualityBench>>>();
+    const started: QualityBenchJob = { ...run("b-live", "", [true], "l"), status: "running", completedAt: null, progress: { currentCategory: "qa", categoryDone: 0, categoryTotal: 4, done: 0, total: 4, message: "Running…" } };
+    vi.mocked(listQualityBench).mockReset().mockImplementationOnce(() => dInit.promise).mockResolvedValue({ active: started, last: null, history: [summaryOf(r1)], defaults });
+    vi.mocked(startQualityBench).mockReset().mockResolvedValue(started);
+    const startRace = render(<QualityBenchDialog open sparkId="s1" llmPort={18000} modelId="m" contextLength={32768} onClose={() => {}} />);
+    const modal = document.querySelector('[role="dialog"]') as HTMLElement;
+    await act(async () => ([...modal.querySelectorAll("button")].find((b) => b.textContent === "Run quality bench") as HTMLButtonElement).click());
+    await flush();
+    dInit.resolve({ active: { ...r1, status: "running" }, last: null, history: [summaryOf(r1)], defaults });
+    await flush();
+    expect([Boolean(modal.querySelector('[role="progressbar"]')), modal.textContent?.includes("run one")]).toEqual([true, false]);
+    await act(async () => startRace.root.unmount());
+
+    // 3) 503 failure on initial list (no false empty state) and on View (clears loading, marks runner disconnected).
+    const err503 = Object.assign(new Error("Remote runner unavailable"), { status: 503, code: "RUNNER_UNAVAILABLE" });
+    vi.mocked(listQualityBench).mockReset().mockRejectedValueOnce(err503);
+    const failInit = render(<QualityBenchDialog variant="page" sparkId="sparky" llmPort={18000} modelId="m" contextLength={32768} />);
+    await flush();
+    expect([failInit.container.querySelector(".bp-empty"), failInit.container.querySelector('[role="alert"]')?.textContent?.includes("Runner sparky disconnected")]).toEqual([null, true]);
+    await act(async () => failInit.root.unmount());
+
+    vi.mocked(listQualityBench).mockReset().mockResolvedValue({ active: null, last: null, history: [summaryOf(r2)], defaults });
+    vi.mocked(getQualityBench).mockReset().mockRejectedValueOnce(err503);
+    const failView = render(<QualityBenchDialog variant="page" sparkId="sparky" llmPort={18000} modelId="m" contextLength={32768} />);
+    await flush();
+    await openLatest(failView.container);
+    expect([failView.container.querySelector('[role="alert"]')?.textContent?.includes("Runner sparky disconnected"), failView.container.textContent?.includes("Remote runner unavailable"), (failView.container.querySelector(".q-latest button.btn--primary") as HTMLButtonElement).disabled]).toEqual([true, true, false]);
+    await act(async () => failView.root.unmount());
+  });
+
+  it("suppresses background polls during slow initial/poll/scoped loads and resumes after errors or target changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const defer = <T,>() => { let resolve!: (v: T) => void, reject!: (e: Error) => void; return { promise: new Promise<T>((res, rej) => { resolve = res; reject = rej; }), resolve, reject }; };
+      const summaryOf = (j: QualityBenchJob): QualityBenchJob => { const { items, ...rest } = j.results; return { ...j, results: { ...rest, itemCount: items?.length ?? 0 } }; };
+      const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); await flush(); };
+      const r1 = run("b-p1", "run one", [true, false], "a"), r2 = run("b-p2", "run two", [true, true], "b");
+      r1.config.port = 8888; r2.config.port = 18000;
+      const [dInit, dSlowPoll, dScope, dTarget2] = Array.from({ length: 4 }, () => defer<Awaited<ReturnType<typeof listQualityBench>>>());
+      const err503 = Object.assign(new Error("Remote runner unavailable"), { status: 503, code: "RUNNER_UNAVAILABLE" });
+      vi.mocked(listQualityBench).mockReset()
+        .mockImplementationOnce(() => dInit.promise).mockImplementationOnce(() => dSlowPoll.promise)
+        .mockImplementationOnce(() => dScope.promise).mockRejectedValueOnce(err503)
+        .mockResolvedValueOnce({ active: null, last: null, history: [summaryOf(r1)], defaults }).mockImplementationOnce(() => dTarget2.promise);
+
+      const { container, root } = render(<QualityBenchDialog variant="page" sparkId="s1" llmPort={18000} modelId="m" contextLength={32768} />);
+      await tick(10000); expect(listQualityBench).toHaveBeenCalledTimes(1);
+      dInit.resolve({ active: null, last: null, history: [summaryOf(r1)], defaults }); await flush();
+      expect(container.querySelector(".bp-table tbody")?.textContent).toContain("run one");
+      await tick(10000); expect(listQualityBench).toHaveBeenCalledTimes(2);
+      dSlowPoll.resolve({ active: null, last: null, history: [summaryOf(r2), summaryOf(r1)], defaults }); await flush();
+      expect(container.querySelector(".bp-table tbody")?.textContent).toContain("run two");
+      const scopeSel = container.querySelector('select[aria-label="History scope"]') as HTMLSelectElement;
+      await act(async () => { scopeSel.value = "8888"; scopeSel.dispatchEvent(new Event("change", { bubbles: true })); });
+      await tick(5000); expect(listQualityBench).toHaveBeenCalledTimes(3);
+      dScope.resolve({ active: null, last: null, history: [summaryOf(r1)], defaults }); await flush();
+      await tick(5000);
+      expect([vi.mocked(listQualityBench).mock.calls.at(-1), container.querySelector('[role="alert"]')?.textContent?.includes("Runner s1 disconnected")]).toEqual([["s1", 18000, 8888, "poll"], true]);
+      await tick(5000); expect(container.querySelector('[role="alert"]')).toBeNull();
+      await act(async () => root.render(<QualityBenchDialog variant="page" sparkId="s2" llmPort={18000} modelId="m" contextLength={32768} />));
+      await tick(5000); expect(listQualityBench).toHaveBeenCalledTimes(6);
+      dTarget2.resolve({ active: null, last: null, history: [{ ...summaryOf(r2), sparkId: "s2" }], defaults }); await flush();
+      expect(container.querySelector(".bp-table tbody")?.textContent).toContain("run two");
+      await act(async () => root.unmount()); await tick(5000); expect(listQualityBench).toHaveBeenCalledTimes(6);
+    } finally { vi.useRealTimers(); }
   });
 });
